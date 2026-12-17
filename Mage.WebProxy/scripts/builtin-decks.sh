@@ -34,7 +34,7 @@ OUT_DEFAULT="web/frontend/decks/builtin.json"
 
 if [ ! -d "$MODULE/target/classes" ]; then
   echo "ERROR: Mage.WebProxy/target/classes missing — build the module first:" >&2
-  echo "  flock /tmp/waved-maven.lock mvn -q -nsu -pl Mage.WebProxy install -DskipTests" >&2
+  echo "  flock /tmp/waved-maven.lock mvn -q -nsu -Pwebui -pl Mage.WebProxy install -DskipTests" >&2
   exit 1
 fi
 if [ ! -f "$MODULE/db/cards.h2.mv.db" ]; then

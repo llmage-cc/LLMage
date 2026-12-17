@@ -49,6 +49,7 @@ public class ShowOfConfidenceTest extends CardTestPlayerBase {
 
         // cast and copy 3x
         castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Show of Confidence", "Balduvian Bears");
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, false); // no change target (copy 1)
         setChoice(playerA, false); // no change target (copy 2)
         setChoice(playerA, false); // no change target (copy 3)

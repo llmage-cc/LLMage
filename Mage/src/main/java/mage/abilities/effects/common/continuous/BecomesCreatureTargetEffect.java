@@ -40,6 +40,8 @@ import mage.util.CardUtil;
  */
 public class BecomesCreatureTargetEffect extends ContinuousEffectImpl {
 
+    private static final long serialVersionUID = -3869594114358447406L;
+
     protected Token token;
     protected boolean loseAllAbilities;
     protected boolean addStillALandText;

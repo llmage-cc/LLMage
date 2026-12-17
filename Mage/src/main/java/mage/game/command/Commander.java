@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.UUID;
 
 public class Commander extends CommandObjectImpl {
+    private static final long serialVersionUID = 3064102993559191541L; // save-compat pin: 1.4.63V1 corpus
 
     private final Card sourceObject;
     private boolean copy;
@@ -62,6 +63,7 @@ public class Commander extends CommandObjectImpl {
                         break;
                     case SPLICE: // only from hand
                     case SPLIT_AFTERMATH: // only from graveyard
+                    case VENGEANCE_SPELL: // only from graveyard
                     case PREPARE_SPELL: // only from exile when main card is Prepared
                         // can't use from command zone
                         break;

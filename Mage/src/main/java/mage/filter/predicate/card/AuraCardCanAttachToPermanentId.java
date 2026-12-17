@@ -4,6 +4,7 @@ import mage.cards.Card;
 import mage.filter.predicate.Predicate;
 import mage.game.Game;
 import mage.game.permanent.Permanent;
+import mage.util.CardUtil;
 
 import java.util.UUID;
 
@@ -12,6 +13,7 @@ import java.util.UUID;
  */
 // Use this predicate if a aura card comes into play attached to a permanent without targeting
 public class AuraCardCanAttachToPermanentId implements Predicate<Card> {
+    private static final long serialVersionUID = -4134387609884601557L; // save-compat pin: 1.4.63V1 corpus
 
     private final UUID toBeCheckedPermanentId;
 
@@ -25,7 +27,8 @@ public class AuraCardCanAttachToPermanentId implements Predicate<Card> {
         if (permanent == null || input == null || !input.isEnchantment(game)) {
             return false;
         }
-        return input
+        // double faced cards: a main card has no own spell ability, must check the side that enters the battlefield
+        return CardUtil.getDefaultCardSideForBattlefield(game, input)
                 .getSpellAbility()
                 .getTargets()
                 .stream()

@@ -9,6 +9,8 @@ import mage.target.Target;
  * @author notgreat
  */
 public class ConditionalTargetAdjuster implements TargetAdjuster {
+    private static final long serialVersionUID = 3981333808326780008L; // save-compat pin: 1.4.63V1 corpus
+
     private final Condition condition;
     private final boolean keepBlueprintTarget;
     private final Target replacementTarget;
@@ -66,14 +68,10 @@ public class ConditionalTargetAdjuster implements TargetAdjuster {
     }
 
     @Override
-    public void addDefaultTargets(Ability ability) {
-        if (blueprintTarget == null && !ability.getTargets().isEmpty()) {
-            blueprintTarget = ability.getTargets().get(0).copy();
+    public void addDefaultTargets(Target firstTarget) {
+        if (blueprintTarget == null && firstTarget != null) {
+            blueprintTarget = firstTarget.copy();
         }
-    }
-    @Override
-    public void clearDefaultTargets() {
-        blueprintTarget = null;
     }
 
     @Override

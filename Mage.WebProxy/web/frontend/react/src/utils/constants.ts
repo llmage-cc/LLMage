@@ -81,7 +81,9 @@ export const LLM_CONFIG_SECTIONS: LLMConfigSection[] = [
     { key: 'transcriptDir', label: 'Transcript Dir', type: 'text', value: '', placeholder: '(disabled)' },
   ]},
   { name: 'Personality', fields: [
-    { key: 'personalityEnabled', label: 'Personality Enabled', type: 'checkbox', value: true },
+    // OFF by default: personalities add prompt noise and can confound
+    // model-vs-model comparison. Users can still tick this on per seat.
+    { key: 'personalityEnabled', label: 'Personality Enabled', type: 'checkbox', value: false },
     { key: 'personalityName', label: 'Personality', type: 'personality_select', value: '', placeholder: '(auto-detect)' },
     { key: 'botName', label: 'Bot Name', type: 'personality_select', value: '', placeholder: '(random)' },
   ]},

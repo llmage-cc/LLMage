@@ -17,13 +17,13 @@ Every operational entry point in LLMage is a script under `scripts/`, plus a sho
 | Command | What it does |
 |---|---|
 | `export MAVEN_OPTS=-Xmx9g` | Raises the Maven heap. The reactor runs out of memory in `mage-sets` at the default heap. |
-| `mvn clean install -DskipTests` | Builds every module and installs the artifacts locally. |
+| `mvn clean install -DskipTests -Pllmage` | Builds every default module and installs the artifacts locally. The opt-in legacy web proxy (`-Pwebui`) is not included. |
 | `(cd Mage.Server && mvn package assembly:single -DskipTests)` | Produces `Mage.Server/target/mage-server.zip`, the runtime jar list the deploy reads. |
-| `scripts/deploy-release.sh` | Copies the assembly into `Mage.Server/release/lib/` and `release/plugins/`, verifying each jar by MD5. Fails if a proxy jar reaches `lib/`. |
-| `mvn -pl Mage.WebProxy install -DskipTests -Pllmage` | Builds the proxy in the LLMage flavor, with the `/llm-relay` route. A plain build omits it. |
+| `scripts/deploy-release.sh` | Copies the assembly into `Mage.Server/release/lib/` and `release/plugins/`, verifies each jar opens as a jar, and MD5-checks the project jars against their build outputs. Removes/refuses any proxy jar in `lib/`. Stages the opt-in proxy jar only with `XMAGE_WEBUI=1`. |
+| `mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage` | Builds the opt-in legacy web proxy in the LLMage flavor, with the `/llm-relay` route. `-Pwebui` adds the proxy module to the reactor; a build without `-Pllmage` omits the relay. |
 | `(cd Mage.WebProxy/web/frontend/react && npm ci && npm run build)` | Builds the frontend into `Mage.WebProxy/web/frontend/`. |
 | `mvn -pl Mage.Server.Console install -DskipTests` | Builds the headless runner that `run-bot-game.sh` needs. |
-| `Mage.WebProxy/scripts/build-stock.sh` | Builds the stock proxy and frontend pair for official servers. |
+| `Mage.WebProxy/scripts/build-stock.sh` | Builds the stock proxy and frontend pair for official servers (from inside `Mage.WebProxy`, so no `-Pwebui` is needed). |
 
 `make build`, `make test`, and `make package` wrap the install, JUnit, and packaging steps.
 
@@ -32,7 +32,7 @@ Every operational entry point in LLMage is a script under `scripts/`, plus a sho
 | Script | What it does | Usage and notes |
 |---|---|---|
 | `start-server.sh` | The canonical LLM configuration point. Archives logs, recreates plugin symlinks, then starts `mage.server.Main` with the `xmage.llm*` properties set from its environment block. | `scripts/start-server.sh`. No arguments. Reads `LLM1_*`, `LLM2_*`, `LLM_*`, `XMAGE_CONFIG_PATH`, `XMAGE_SERVER_HEAP`. Port `17171` by default. |
-| `start-server-charm.sh` | Hosted launcher. Reads a key file, exports it to both seats, and delegates to `start-server.sh`. | `XMAGE_KEY_FILE=<path> scripts/start-server-charm.sh`. `XMAGE_LLM_PROVIDER` selects a preset (`charm` or `ollama`); endpoint, model, and effort are overridable. Exits `1` without a readable key file. |
+| `start-server-charm.sh` | Hosted launcher. Reads a key file, exports it to both seats, and delegates to `start-server.sh`. | `XMAGE_KEY_FILE=<path> scripts/start-server-charm.sh`. `XMAGE_LLM_PROVIDER` selects a preset (`charm`, `ollama`, or `commandcode`); endpoint, model, and effort are overridable. Exits `1` without a readable key file. |
 | `start-client.sh` | Starts the Swing desktop client. | `scripts/start-client.sh`. The header documents host and port arguments, but the client only parses its own mode flags; enter the address in the connect dialog. |
 | `start-proxy.sh` | Starts the web proxy that serves the React client and bridges browsers to the server. | `scripts/start-proxy.sh [--port <port>] [--bind <ip>]`. Defaults to `127.0.0.1:8090`. Exits `1` if the proxy jar is missing; the frontend must be built first or there is no UI to serve. |
 | `bootstrap-plugins.sh` | Recreates `plugins/` symlinks from the release jars; fails on a dangling link. | `scripts/bootstrap-plugins.sh`. Idempotent; called by `start-server.sh`. |
@@ -51,6 +51,7 @@ To stop a server, stop the JVM you started: `Ctrl+C` in the foreground, or the P
 | `replay-retention.sh` | Prunes `<uuid>.game` and `<uuid>.json` pairs by byte budget or age, oldest first. Dry-run by default. | `scripts/replay-retention.sh [DIR] --max-bytes SIZE --max-age-days N --keep N [--apply]`. One policy required. Deletes `.json` before `.game`, skips files modified in the last 120 seconds, and ignores non-UUID names. Exit `0` completed, `1` fatal. |
 | `replay-codec-migrate.sh` | Converts legacy gzip saves to the zstd container. Verifies the round trip before replacing the file. | `scripts/replay-codec-migrate.sh [dir] [--dry-run]`. Defaults to `saved`; needs the `zstd` command. Safe to re-run. |
 | `replay-uid-recover.sh` | Rewrites a save written by another build so the current build can read it. | `scripts/replay-uid-recover.sh [--in-place] <file-or-dir>...`. Without `--in-place`, writes `<name>.recovered.game` beside the source. |
+| `refresh-mtgjson-pin.sh` | Downloads the current MTGJSON v5 `AllPrintings.json.zip` and `AtomicCards.json.zip`, then prints new `Mage.Verify/mtgjson-pin.txt` lines and staging steps. Changes nothing in the repository by itself. | `scripts/refresh-mtgjson-pin.sh`. Needs `curl`. Stage the same bytes for `-Dxmage.mtgjson.dir` and verify each with `sha256sum` before committing the pin; never hand-edit the hashes. The audit itself is a local Maven run: see [Testing](../developer-guide/testing.md#card-data-verification). |
 
 ## Watch a running server
 
@@ -78,12 +79,12 @@ These are developer gates, not player tools. They catch the class of change that
 
 | Script | What it does | Usage and notes |
 |---|---|---|
-| `check-serial-uid-drift.sh` | Fails when a save-path class has no pinned `serialVersionUID` and no allowlist row. With `--changed`, also fails when a changed class's computed UID differs from its pin. | `scripts/check-serial-uid-drift.sh [--changed [BASE]] [--update-allowlist]`. Exit `0` pass, `1` violations, `2` build error. |
+| `check-serial-uid-drift.sh` | Fails when a save-path class has no pinned `serialVersionUID` and no allowlist row. `--changed [BASE]` is accepted for compatibility but `BASE` is ignored: phase 2 delegates to `check-save-uid-manifest.sh`, which checks every save-surface class against the persisted manifest (a strict superset of changed-vs-base). | `scripts/check-serial-uid-drift.sh [--changed [BASE]] [--update-allowlist]`. Exit `0` pass, `1` violations, `2` build error. |
 | `check-save-uid-manifest.sh` | Recomputes the class-to-UID manifest and fails on any difference: changed value, missing class, new class, or unresolvable row. | `scripts/check-save-uid-manifest.sh [--write-manifest] [--affected-saves DIR...] [--self-test] [--debug]`. `--affected-saves` reports whether a corpus would still load. |
 | `self-test-save-uid-manifest.sh` | Negative control: perturbs one class, asserts the manifest gate fails while the per-class gate passes, then restores the file. | `scripts/self-test-save-uid-manifest.sh`. |
 | `gen-serial-oracle-cp.sh` | Rebuilds the dependency classpath the two gates use. | `scripts/gen-serial-oracle-cp.sh`. Run after a dependency change. |
 
-`make check-serial-uid` runs both gates. `make check-serial-uid-selftest` runs the control and needs `XMAGE_GAME_FIXTURES` pointing at a directory of `.game` saves, since the repository ships none.
+`make check-serial-uid` runs both gates. `make check-serial-uid-selftest` runs the control and needs `XMAGE_GAME_FIXTURES` pointing at a directory of `.game` saves, because the repository tracks only a single pre-game fixture, not a save corpus.
 
 ## Verification harnesses (development and test only)
 
@@ -102,7 +103,7 @@ The live-stack harnesses each reserve their own ports and start their own server
 
 The live harness wrappers exit `0` when every check passes, `2` when a check fails, and `3` when the stack or a prerequisite is missing, so a broken setup is never mistaken for a product failure. The two offline replay harnesses differ: both exit `1` for a failed phase, but only the cross-game harness defines `2` for a usage or build error.
 
-Each wrapper has companion drivers in the same directory (the `reasonverify-*` family, a `.py` driver beside each `.sh` wrapper, and the Java driver behind the cross-game harness). Run the wrapper, not the companion.
+The multi-step wrappers have companion drivers: `verify-llm-sideboard-live.py`, `verify-early-submit-repro.py`, `verify-postgame-reflection-async.py` (+ launch/teardown), `reasonverify-*.py` for `verify-reason-field-live.sh`, and `VerifyReplayLlmCrossgame.java`. `verify-run-bot-game-host.sh` and `verify-replay-retention.sh` are self-contained; run the wrapper, not the companion.
 
 ## In-client commands
 
@@ -121,19 +122,19 @@ Both clients send chat lines beginning with a backslash to the server as command
 
 The web client also understands `/help`, `/clear`, and `/whisper` (or `/w`) without a round trip. Everything else beginning with `/` is forwarded unchanged, so the server stays authoritative.
 
-`\botgame` takes the flags below in any order, then an optional format name or one or two absolute deck paths.
+`\botgame` takes the flags below in any order, then an optional format name (used verbatim as the deck-type name, so pass the full name, for example `Constructed - Legacy`) or one or two absolute deck paths.
 
 | Form | Result |
 |---|---|
 | `\botgame` | LLM seat versus MAD AI, both on generated 40-card decks. |
-| `\botgame Legacy` | Same, with Legacy deck construction. |
+| `\botgame Constructed - Legacy` | Same, with Legacy deck construction. |
 | `\botgame --bo3` | Best-of-three instead of one game. |
 | `\botgame --llm2` | LLM versus LLM, using the second model configuration. |
 | `\botgame /path/one.dck /path/two.dck` | Two explicit decks. Paths must be absolute; a deck under fifteen cards is refused. |
 
 ## Environment variables
 
-The launchers read these; a value in your shell wins over the script's default.
+For `start-server.sh`, environment overrides work only for assignments written as `${VAR:-default}`; fixed assignments such as `LLM1_STREAM="true"`, `LLM_CONV_MAX_EXCHANGES="0"`, and `LLM_MAX_TOKENS="65536"` must be edited in the script. The hosted-launcher and proxy variables below are read directly by their own launcher or process.
 
 | Variable | Meaning |
 |---|---|

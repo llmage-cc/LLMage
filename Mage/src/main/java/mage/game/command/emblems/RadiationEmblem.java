@@ -6,7 +6,6 @@ import mage.abilities.condition.Condition;
 import mage.abilities.effects.OneShotEffect;
 import mage.abilities.triggers.BeginningOfFirstMainTriggeredAbility;
 import mage.cards.Cards;
-import mage.cards.FrameStyle;
 import mage.cards.repository.TokenInfo;
 import mage.cards.repository.TokenRepository;
 import mage.constants.Outcome;
@@ -26,10 +25,10 @@ import mage.players.Player;
  * @author Susucr
  */
 public class RadiationEmblem extends Emblem {
+    private static final long serialVersionUID = 2083450303889152135L; // save-compat pin: 1.4.63V1 corpus
 
     public RadiationEmblem() {
         super("Radiation");
-        this.frameStyle = FrameStyle.M15_NORMAL;
 
         this.getAbilities().add(new BeginningOfFirstMainTriggeredAbility(
                 Zone.ALL, TargetController.YOU, new RadiationEffect(), false

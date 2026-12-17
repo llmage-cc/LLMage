@@ -178,7 +178,7 @@ export function resetPromptLifecycle(): void {
   onPromptClearedForAutoTapRun()
 }
 
-// ── Game-log reset across games in one session (issues 2026-09-14 F-A14) ──
+// ── Game-log reset across games in one session ──
 //
 // A new game in the same session must start with an empty game log; without this
 // the previous game's result sits above the new game's start and the log

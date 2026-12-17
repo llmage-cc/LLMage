@@ -23,7 +23,7 @@ The browser sends every request over one WebSocket; the proxy translates it into
 
 ## Start the proxy
 
-The proxy needs the XMage server, a built proxy jar, and a built front end. Start the server first, then run:
+The proxy is a legacy, opt-in part of the build: `Mage.WebProxy` is not in the default Maven reactor, so build it explicitly with `-Pwebui` (for example `mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage`) and build the front end. Start the server first, then run:
 
 ```bash
 cd <path-to-xmage>
@@ -139,7 +139,7 @@ The right pane holds the seats. Each row shows **You** or **Opponent N**, a seat
 
 ![LLM seat configuration with the five tabs and Core fields](../media/player-guide/web-llm-seat.png)
 
-An LLM seat expands into five tabs, as on the desktop client: **Core**, **Behavior**, **Personality**, **Conversation**, and **Summarization**. An empty field means the server default or an automatic choice. The deck field accepts pasted text, an uploaded `.dck`, `.txt`, or `.dec` file, a saved deck, a built-in deck, or a random deck.
+An LLM seat expands into five tabs, as on the desktop client: **Core**, **Behavior**, **Personality**, **Conversation**, and **Summarization**. An empty field means the server default or an automatic choice. Personality injection is off unless **Personality Enabled** is selected. The deck field accepts pasted text, an uploaded `.dck`, `.txt`, or `.dec` file, a saved deck, a built-in deck, or a random deck.
 
 **+ Add Player** adds a seat; the minimum is two. **Start Game** creates the table and seats you; **Cancel** closes without sending anything. Joining someone else's table uses the same dialog in **Join Table** mode, which shows only the deck field, **Join**, and **Cancel**.
 
@@ -156,7 +156,7 @@ The rail keeps the controls that are not part of the question, including **Pass 
 ## The LLM tab
 
 
-The rail has up to three tabs: **Game Log**, **Chat**, and **LLM**. The **LLM** tab appears only when the build, the connected server, and the current game all qualify — an LLMage bundle, an LLMage server, and at least one LLM seat. It shows one sub-tab per LLM player, with the conversation, reasoning, and streaming output as they arrive. If the table does not share LLM chat, the panel says no exchanges are visible to you.
+The rail has up to three tabs: **Game Log**, **Chat**, and **LLM**. The **LLM** tab appears only when the build, the connected server, and the current game all qualify — an LLMage bundle, an LLMage server, and at least one LLM seat that has produced at least one exchange. It shows one sub-tab per LLM player, with the conversation, reasoning, and streaming output as they arrive. If the table does not share LLM chat, the panel says no exchanges are visible to you.
 
 ![LLM tab with one sub-tab per LLM seat and a completed decision, including the model's reasoning](../media/player-guide/web-llm-tab.png)
 
@@ -190,13 +190,13 @@ Settings live in the browser, not on the server. [Keyboard shortcuts](../referen
 
 ## Stock servers and the LLMage build
 
-Two separate gates decide what the browser shows. The first is the build:
+Two separate gates decide what the browser shows. The first is the build (the proxy module is opt-in; add `-Pwebui`):
 
 | Build | Front end | Proxy jar | LLM features |
 |---|---|---|---|
-| LLMage | `npm run build` | `-Pllmage` | Present |
-| Minimal | `npm run build` | plain `mvn` | No relay route; the browser-key bridge is unavailable |
-| Stock | `VITE_LLMAGE=false npm run build` | `-Pstock` | Compiled out; branding reads **Connect to XMage** |
+| LLMage | `npm run build` | `-Pwebui -Pllmage` | Present |
+| Minimal | `npm run build` | `-Pwebui` (no flavor profile) | No relay route; the browser-key bridge is unavailable |
+| Stock | `VITE_LLMAGE=false npm run build` | `-Pwebui -Pstock` | Compiled out; branding reads **Connect to XMage** |
 
 The second gate is the server. After the handshake the proxy reads the server's own advertised player types and version, then sends a capability object with the `connected` message:
 
@@ -207,7 +207,7 @@ The second gate is the server. After the handshake the proxy reads the server's 
 | `replaySidecar` | Same signal as `llm` | Saved files carry searchable metadata: players, decks, winner, timestamps |
 | `serverVersion` | The version parses | Reported for diagnostics; never used to guess capabilities |
 
-The scrubber and sidecar follow the LLM signal: an official server has no seek call and its version string is identical to LLMage's.
+The scrubber and sidecar follow the LLM signal: an official server has no seek call, and its version string does not distinguish it from LLMage's.
 
 Against a stock server the LLM seat option, its configuration block, the rail's LLM tab, and the chat-sharing checkbox all disappear, and the proxy refuses LLM requests outright. A stock **bundle** ships no LLM code at all, even when the server supports it.
 

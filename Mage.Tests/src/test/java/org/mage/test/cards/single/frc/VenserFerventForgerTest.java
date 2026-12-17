@@ -36,6 +36,7 @@ public class VenserFerventForgerTest extends CardTestPlayerBase {
         castSpell(2, PhaseStep.PRECOMBAT_MAIN, playerA, venser, null, bolt);
         setModeChoice(playerA, "1");
         addTarget(playerA, bolt);
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, true); // change targets of the first copy
         addTarget(playerA, playerB);
         setChoice(playerA, true); // change targets of the second copy

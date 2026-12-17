@@ -8,13 +8,13 @@ An LLM seat hands one player's decisions to a language model. The model receives
 
 ## What an LLM seat is
 
-An LLM seat is a player like any other: it has a name, a deck, a seat at the table, and a life total. What differs is where its answers come from. A normal computer opponent follows a heuristic script. An LLM seat sends each decision to a model behind an OpenAI-compatible chat endpoint and executes the answer it gets back.
+An LLM seat is a player like any other: it has a name, a deck, a seat at the table, and a life total. What differs is where its answers come from. A normal computer opponent follows a heuristic script. An LLM seat sends non-trivial decisions to a model behind its configured provider endpoint and executes the answer it gets back.
 
 The engine keeps authority over the rules. It decides which actions are legal, builds the menu the seat may choose from, and rejects anything that does not parse. The model never moves a card on its own; it selects among options the engine already approved.
 
 Almost every decision class reaches the model: mulligans, priority and mana plans, targets, modes, piles, amounts, trigger order, attackers and blockers, card selection, and sideboarding.
 
-Two situations deliberately skip the model call. A priority window whose only option is a single land play is played automatically; there is nothing to choose. While a skip is active, the seat passes priority without asking the model until something changes on the stack or the turn moves on.
+Three situations deliberately skip the model call. A priority window with no legal action passes automatically. A window whose only real action is one land play plays that land automatically; if the engine rejects it, the normal model path runs. While a skip is active, the seat passes priority without asking the model until something changes on the stack or the turn moves on.
 
 The seat reads text, not images. Card rules text appears in full the first time a card shows up in a prompt; later prompts show a short form with name, cost, types, and power/toughness. The system prompt carries the full decklist and sideboard.
 
@@ -52,17 +52,17 @@ In the game-room chat, the `\botgame` command creates a two-seat table, fills th
 | `\botgame Constructed - Legacy` | Same, with `Constructed - Legacy` as the deck type |
 | `\botgame --llm2` | Two LLM seats against each other |
 | `\botgame --llm2 --bo3` | Two LLM seats, best of three |
-| `\botgame --llm2 <deck-one.dck> <deck-two.dck>` | Two LLM seats with named deck files |
+| `\botgame --llm2 /path/one.dck /path/two.dck` | Two LLM seats with named deck files |
 
-Deck-file arguments are paths on the server machine; without one, a deck is generated.
+Deck-file arguments are absolute paths on the server machine; without one, a deck is generated.
 
 ## Names and personalities
 
-A seat that joins without a name gets one built from its model and a personality name, for example `deepseek-v4-flash-kestrel`. The model part is the model identifier cut at the first colon or slash. Names are deduplicated within a game.
+A seat that joins without a name gets one built from its model and a name drawn from the 35-entry personality registry, for example `deepseek-v4-flash-Kestrel`. The model part is the model identifier cut at the first colon or slash. Names are deduplicated within a game. This naming still happens when personality injection is off.
 
-A name you typed on the seat is kept. **Bot Name** in the seat configuration replaces it with a specific personality name from the registry.
+A name you typed on the seat is kept. **Bot Name** in the seat configuration replaces it with a specific registered name.
 
-Personality is a prompt section, not a separate model. Each registered name carries a character sketch and a playstyle note, appended to the system prompt when **Personality Enabled** is on and the seat's name resolves to a registered entry. The section restates that the goal is still to win. A name outside the registry adds nothing.
+**Personality injection is off by default.** Enable **Personality Enabled** to append the selected or name-derived character sketch and playstyle note to the system prompt; choosing a name alone does not opt in. The section restates that the goal is still to win. A name outside the registry adds no personality section.
 
 **Personality** in the seat dialog pins which character is used, independent of the seat's name. Leave it at auto-detect to follow the name.
 
@@ -75,7 +75,7 @@ Each seat can run a different model, endpoint, and key. Server defaults come fro
 | Model | Model identifier. The refresh button next to the field asks the endpoint for its model list. Empty keeps the server default. |
 | Provider | Endpoint URL, chosen from the server's allowed providers or typed as a custom URL. Empty keeps the server default. |
 | API Key | Key for this seat. In the web client a typed key stays in your browser and is never stored on the server. Empty uses the server's key for the default endpoint. |
-| API Dialect | The wire protocol the seat speaks to the provider: default, chat-completions, openai-responses, or anthropic-messages. `default` keeps the server's dialect (the desktop dialog calls this "(server default)"). |
+| API Dialect | The wire protocol the seat speaks to the provider: default, chat-completions, openai-responses, or anthropic-messages. `default` keeps the server's dialect (the desktop dialog calls this "(server default)"). The desktop **LLM Config...** dialog and the LLMage-Nexus web lobby expose this field; the engine web client's seat form does not. |
 | Reasoning Effort | Thinking level for this seat: default, low, medium, high, or max. `default` keeps the server's level. |
 | Thinking Enabled | Sends thinking parameters with each request. Turn it off for a provider that rejects them. |
 | Temperature | Off means the request omits the field and the provider applies its own default. |
@@ -95,7 +95,7 @@ Thinking models spend part of their output budget on reasoning. The operator set
 | Thinking dialect | How the request asks for reasoning within the seat's API dialect: a reasoning-effort level, or an explicit token budget. A provider that speaks one and receives the other rejects the request. Not to be confused with the API dialect on the Core tab, which picks the provider's HTTP API shape. |
 | Reasoning effort | Named level the model is asked to use. Lower levels answer faster and reason less. |
 | Reasoning cap | Hard ceiling on reasoning tokens, so a reasoning loop cannot consume the whole reply. |
-| Terse stop | Cuts the reply at the first line break on prompts that demand a strict answer, so trailing commentary never reaches the parser. |
+| Terse stop | On a non-thinking seat with no REASON-line request, cuts a strict-format reply at the first line break so trailing commentary never reaches the parser. It is never sent while thinking is enabled, because providers can apply it to the reasoning stream. |
 | Startup probe | A one-word test request at table join that carries the configured thinking parameters. A provider that rejects them fails the seat at join instead of mid-game. |
 
 The web seat dialog warns next to **Thinking Enabled** when the provider is likely to reject thinking parameters; if it does, clear that checkbox for the seat.
@@ -115,7 +115,9 @@ flowchart TD
     F -- accepted --> H[Play continues]
 ```
 
-Each priority prompt contains four parts: the events since the seat's last decision, the current board, whether a skip is active, and a numbered list of legal actions. Action `0` always passes priority. Skip controls sit after the numbered actions, and a concede option follows them when the seat is allowed to concede. The reply is a bare number, optionally with a mana plan naming the lands to tap.
+Each priority prompt contains four parts: the events since the seat's last decision, the current board in full, whether a skip is active, and a numbered list of legal actions. Action `0` always passes priority. Skip controls sit after the numbered actions, and a concede option follows them when the seat is allowed to concede. The reply is a bare number, optionally with a mana plan naming the lands to tap.
+
+Both graveyards list every creature card. Non-creature names are capped at five per graveyard and any remainder is counted explicitly. The action list also covers legal casts from other zones and land cards' activated hand abilities, names modal modes, and labels same-name battlefield targets by controller.
 
 ## Pre-game planning and sideboarding
 
@@ -123,15 +125,21 @@ Before the first decision, the seat reads its decklist and writes a game plan: a
 
 When a deck has a sideboard and the match has another game, the seat reviews the finished game, proposes swaps, and writes a revised plan for the new configuration. With no sideboard, or in a single game, it submits the deck unchanged.
 
+Markdown list markers and emphasis are normalized before card-name resolution. A `Reasoning:`, `Explanation:`, `Note:`, or `Notes:` trailer cuts off the card list rather than becoming a card name. A proposed deck must preserve the registered maindeck and sideboard counts and satisfy constructed size limits; an illegal result gets up to two correction prompts. Persistent failure submits the unchanged registered deck and quits the match instead of leaving the table stuck.
+
+For a browser-held key, a sideboard prompt that could not be delivered is re-sent with 2/4/8/16/30/30-second waits inside one 90-second budget shared by the sideboard phase. A delivered prompt that times out, or a provider error, is not retried by this mechanism.
+
 ## Retries and failures
 
-A failed call is retried up to five times. Rate limits and server errors are retried with growing delays, and a provider's own retry hint wins over the built-in delay. Network drops and empty answers are retried as well. Other client errors, such as a wrong key or an unknown model, fail immediately; repeating a deterministic refusal only wastes time.
+A failed call is retried up to five times while the server holds the key: direct-provider HTTP 429, 500, 502, 503, and 504 responses, network failures, and empty answers are retryable; a provider's `Retry-After` hint wins over the built-in delay. Other client errors, such as a wrong key or an unknown model, fail immediately. A browser-held key uses the browser's retryable flag instead. A browser timeout or missing live browser session does not enter this five-attempt ladder.
 
-An empty answer usually means the model spent its whole budget thinking. The retries handle it in stages: a nudge asking for the bare answer, then a lower reasoning level on each attempt, and on the last attempt thinking is switched off so the answer gets the full output budget. A model that still returns nothing is treated as broken rather than silently passing priority.
+On an action-number decision with non-empty reasoning but an empty answer channel, a non-truncated response is recovered only when its reasoning unambiguously selects one offered action ID. Otherwise the seat sends at most one corrective prompt per decision, restating the original decision and exact action list. Remaining empty answers use the bounded ladder: a nudge, lower reasoning levels, then a final attempt with thinking disabled. Diagnostics distinguish returned reasoning, billed reasoning tokens, and billed completion tokens instead of assuming that hidden reasoning did not happen.
 
-A strict yes/no prompt that keeps getting prose is its own failure mode: the seat is nudged twice to answer with exactly `yes` or `no`, and a third prose reply forfeits the seat. The game records `llm_format_forfeit`, a two-seat game ends with the opponent as the ordinary winner, and in a multiplayer game the remaining seats play on. A failure while assembling a pre-game prompt, before the provider is ever called, is likewise that seat's `llm_failure` forfeit — never a technical win awarded to someone else.
+A strict yes/no prompt that keeps getting prose is its own failure mode: the seat is nudged twice to answer with `yes`/`no` or the displayed custom option labels, and a third malformed reply forfeits the seat. The game records `llm_format_forfeit`, a two-seat game ends with the opponent as the ordinary winner, and in a multiplayer game the remaining seats play on. A failure while assembling a pre-game prompt, before the provider is ever called, is likewise that seat's `llm_failure` forfeit — never a technical win awarded to someone else.
 
-If the provider cannot be reached at all, the seat concedes with a recorded reason. The game log shows `LLM provider failure` on the losing seat's line, the game ends normally, and in a two-seat game the winner's dialog reads **Victory (by forfeit)**.
+Exhausted or non-retryable provider failure at ordinary priority is logged and takes the legal pass-priority fallback; the match continues. A client-key browser timeout at priority forfeits, as does an unanswerable non-priority callback with no legal pass. Sideboard failures follow the terminal path above. No action is guessed and no heuristic AI takes over.
+
+A client-key seat whose browser connection is not restored within the proxy's grace period forfeits as a disconnection, not a model failure. The game records `seat_disconnected`; the opponent wins as the ordinary winner, with no random technical result, and the end dialog says the seat lost the connection rather than blaming the provider. Ordinary provider failures keep `llm_failure` and its own wording. [LLM chat and logs](llm-chat-and-logs.md) gives the exact end-of-game presentations.
 
 A different failure is an action the engine rejects after the model picked it. The seat makes up to three attempts, and the final one carries the concrete rejection and an instruction not to repeat it. If the model still picks a rejected action, the seat passes priority and logs the stuck decision instead of ending the match.
 
@@ -157,7 +165,7 @@ A best-of-three match produces a separate transcript for each game and seat, wit
 - A provider that hides reasoning returns decisions without an explanation; asking for a one-line reason is the only way to see intent there.
 - The seat cannot talk back. It does not read table chat or reply to it; its conversation view shows what it was thinking, not a dialogue.
 - Model quality is the ceiling. A small model misreads card text, forgets its plan, and picks weak lines; the engine executes those picks faithfully.
-- There is no fallback to the heuristic AI. A broken provider ends the game rather than handing the seat to a script.
+- There is no fallback to the heuristic AI. An unrecoverable priority decision passes loudly; callbacks without a legal pass forfeit the seat instead of handing it to a script.
 
 ## Related
 

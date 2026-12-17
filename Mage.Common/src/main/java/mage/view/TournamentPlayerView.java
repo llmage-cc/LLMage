@@ -2,7 +2,10 @@
 package mage.view;
 
 import java.io.Serializable;
+import java.util.UUID;
 import mage.game.tournament.TournamentPlayer;
+import mage.players.PlayerType;
+import mage.players.net.UserData;
 
 /**
  *
@@ -19,6 +22,13 @@ public class TournamentPlayerView implements Serializable, Comparable {
     private final String history;
     private final int points;
     private final boolean quit;
+    // TV metadata: stable participant identity, type, ratings and elimination state
+    private final UUID playerId;
+    private final PlayerType playerType;
+    private final int generalRating;
+    private final int constructedRating;
+    private final int limitedRating;
+    private final boolean eliminated;
 
     TournamentPlayerView(TournamentPlayer tournamentPlayer) {
         this.name = tournamentPlayer.getPlayer().getName();
@@ -32,8 +42,22 @@ public class TournamentPlayerView implements Serializable, Comparable {
         this.points = tournamentPlayer.getPoints();
         this.results = tournamentPlayer.getResults();
         this.quit = !tournamentPlayer.isInTournament();
-        this.history = tournamentPlayer.getPlayer().getUserData().getHistory();
-        this.flagName = tournamentPlayer.getPlayer().getUserData().getFlagName();
+        this.playerId = tournamentPlayer.getPlayer().getId();
+        this.playerType = tournamentPlayer.getPlayerType();
+        this.eliminated = tournamentPlayer.isEliminated();
+        if (tournamentPlayer.getPlayer().getUserData() == null) {
+            this.history = "";
+            this.flagName = UserData.getDefaultFlagName();
+            this.generalRating = 0;
+            this.constructedRating = 0;
+            this.limitedRating = 0;
+        } else {
+            this.history = tournamentPlayer.getPlayer().getUserData().getHistory();
+            this.flagName = tournamentPlayer.getPlayer().getUserData().getFlagName();
+            this.generalRating = tournamentPlayer.getPlayer().getUserData().getGeneralRating();
+            this.constructedRating = tournamentPlayer.getPlayer().getUserData().getConstructedRating();
+            this.limitedRating = tournamentPlayer.getPlayer().getUserData().getLimitedRating();
+        }
     }
 
     public String getName() {
@@ -67,6 +91,30 @@ public class TournamentPlayerView implements Serializable, Comparable {
 
     public String getHistory() {
         return history;
+    }
+
+    public UUID getPlayerId() {
+        return playerId;
+    }
+
+    public PlayerType getPlayerType() {
+        return playerType;
+    }
+
+    public int getGeneralRating() {
+        return generalRating;
+    }
+
+    public int getConstructedRating() {
+        return constructedRating;
+    }
+
+    public int getLimitedRating() {
+        return limitedRating;
+    }
+
+    public boolean isEliminated() {
+        return eliminated;
     }
 
 }

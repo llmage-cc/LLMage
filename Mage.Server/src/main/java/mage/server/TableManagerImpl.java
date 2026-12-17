@@ -32,6 +32,12 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  */
 public class TableManagerImpl implements TableManager {
 
+    /**
+     * How long a table that nobody has ever joined may sit in WAITING before the health
+     * check removes it (settled contract).
+     */
+    static final long NEVER_JOINED_TABLE_MAX_AGE_MS = 24L * 60 * 60 * 1000; // 24 hours
+
     private final ManagerFactory managerFactory;
     private final Logger logger = Logger.getLogger(TableManagerImpl.class);
     private final DateFormat formatter = new SimpleDateFormat("HH:mm:ss");
@@ -542,11 +548,74 @@ public class TableManagerImpl implements TableManager {
         logger.debug("TABLE HEALTH CHECK - END");
     }
 
+    /**
+     * The pinned idle-table removal rule, as a pure function so it is testable without a
+     * server. A table may be removed only when it is still waiting (WAITING or
+     * READY_TO_START), nobody has ever joined it, no tournament is attached to it, and its
+     * creation time says it has been waiting for at least
+     * {@link #NEVER_JOINED_TABLE_MAX_AGE_MS}.
+     *
+     * <p>Everything else keeps the table: a starting/playing/finished table has left the
+     * waiting states; a joined player may have left again, and that trace is gone from the
+     * seats and the match (hence {@link TableController#hasEverJoined()}); a null creation
+     * time means the age cannot be determined, so the table is left alone. A creation time
+     * in the future (clock went backwards) is younger than the limit, never older.
+     */
+    static boolean shouldRemoveNeverJoinedTable(TableState state, boolean tournamentAttached,
+                                                boolean anybodyEverJoined, Long createdAtMillis, long nowMillis) {
+        if (state != TableState.WAITING && state != TableState.READY_TO_START) {
+            return false;
+        }
+        if (tournamentAttached || anybodyEverJoined) {
+            return false;
+        }
+        if (createdAtMillis == null) {
+            return false;
+        }
+        return nowMillis - createdAtMillis >= NEVER_JOINED_TABLE_MAX_AGE_MS;
+    }
+
+    /**
+     * Sweeps tables that nobody has ever joined and that have been waiting for at least
+     * {@link #NEVER_JOINED_TABLE_MAX_AGE_MS}. Runs from the existing server health check
+     * ({@link #checkHealth()}, every SERVER_HEALTH_CHECK_TIMEOUT_MINS minutes) - there is no
+     * second scheduler. Removal goes through {@link #removeTable(UUID)}, so the chat session,
+     * user references and the room listing are torn down exactly as on a manual delete.
+     */
+    private void removeIdleNeverJoinedTables() {
+        long now = System.currentTimeMillis();
+        for (Table table : getTables()) {
+            getController(table.getId()).ifPresent(controller -> removeTableIfIdle(table, controller, now));
+        }
+    }
+
+    private void removeTableIfIdle(Table table, TableController controller, long now) {
+        // Joins are synchronized on the controller (joinTable/joinTournament), so checking and
+        // removing under this monitor is atomic against a player joining in between. Lock order
+        // is the existing one: controller monitor -> manager locks (same as leaveTable).
+        synchronized (controller) {
+            Date createTime = table.getCreateTime();
+            Long createdAtMillis = createTime == null ? null : createTime.getTime();
+            if (!shouldRemoveNeverJoinedTable(table.getState(), table.isTournament() || table.isTournamentSubTable(),
+                    controller.hasEverJoined(), createdAtMillis, now)) {
+                return;
+            }
+            try {
+                logger.info("Removing idle table nobody ever joined: '" + table.getName() + "' (id "
+                        + table.getId() + ", created " + formatter.format(createTime) + ")");
+                removeTable(table.getId());
+            } catch (Exception e) {
+                logger.error("Failed to remove idle table '" + table.getName() + "' (id " + table.getId() + ")", e);
+            }
+        }
+    }
+
     @Override
     public void checkHealth() {
         //logger.info("Checking tables...");
         // TODO: add memory reports
         // TODO: add broken tables check and report (without seats, without gamecontroller, without active players, too long playing, etc)
         removeOutdatedTables();
+        removeIdleNeverJoinedTables();
     }
 }

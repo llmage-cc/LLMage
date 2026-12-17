@@ -28,6 +28,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public final class RadiantGrace extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = -2226623262238205987L; // save-compat pin: 1.4.63V1 corpus
 
     private static final FilterCreaturePermanent filter
             = new FilterCreaturePermanent("creatures enchanted player controls");
@@ -116,9 +117,9 @@ class RadiantGraceEffect extends OneShotEffect {
         }
 
         game.getState().setValue(TransformingDoubleFacedCard.VALUE_KEY_ENTER_TRANSFORMED + source.getSourceId() + card.getZoneChangeCounter(game), Boolean.TRUE);
-        game.getState().setValue("attachTo:" + card.getOtherSide().getId(), player.getId());
+        AttachEffect.setAttachTo(game, card.getOtherSide().getId(), player.getId());
         if (controller.moveCards(card, Zone.BATTLEFIELD, source, game)) {
-            player.addAttachment(card.getId(), source, game);
+            player.addAttachment(card.getOtherSide().getId(), source, game);
         }
         return true;
     }

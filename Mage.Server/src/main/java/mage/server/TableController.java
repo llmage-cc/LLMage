@@ -151,6 +151,18 @@ public class TableController {
      */
     private volatile int consecutiveDraws = 0;
 
+    /**
+     * True once any player has ever occupied a seat at this table. Set at every join site,
+     * because a player who leaves a not-yet-started table is erased from both the seat
+     * ({@link Table#leaveNotStartedTable(UUID)}) and the match's player list
+     * ({@link Match#quitMatch(UUID)} removes the {@code MatchPlayer}), so neither the seats
+     * nor the match can answer "was this table ever joined?" afterwards. The idle-table
+     * reaper must never remove a table anybody has joined, even when it is empty and back in
+     * WAITING. Volatile: joins run on RPC threads, the health check reads it from the
+     * server-health scheduler thread.
+     */
+    private volatile boolean anybodyEverJoined = false;
+
     public TableController(ManagerFactory managerFactory, UUID roomId, UUID userId, MatchOptions options) {
         this(managerFactory, roomId, userId, null, options);
     }
@@ -368,6 +380,7 @@ public class TableController {
         }
 
         table.joinTable(player, seat);
+        markJoined();
         logger.debug("Player " + player.getName() + " id: " + player.getId() + " joined tableId: " + table.getId());
         //only inform human players and add them to sessionPlayerMap
         if (seat.getPlayer().isHuman()) {
@@ -604,6 +617,7 @@ public class TableController {
 
         match.addPlayer(player, deck);
         table.joinTable(player, seat);
+        markJoined();
 
         //only inform human players and add them to sessionPlayerMap
         if (seat.getPlayer().isHuman()) {
@@ -629,6 +643,7 @@ public class TableController {
         }
         match.addPlayer(player, deck);
         table.joinTable(player, seat);
+        markJoined();
 
         // Apply per-seat LLM config overrides for tournament sub-tables too
         if (seat.getLlmPlayerConfig() != null && LLMPlayerHelper.isLLMPlayer(player)) {
@@ -1922,6 +1937,16 @@ public class TableController {
 
         }
         managerFactory.chatManager().destroyChatSession(chatId);
+    }
+
+    /** See {@link #anybodyEverJoined}. Called from every join site, including the tournament sub-table and bot-game paths. */
+    void markJoined() {
+        anybodyEverJoined = true;
+    }
+
+    /** For the idle-table reaper: has any player ever joined this table? */
+    boolean hasEverJoined() {
+        return anybodyEverJoined;
     }
 
     public synchronized TableState getTableState() {

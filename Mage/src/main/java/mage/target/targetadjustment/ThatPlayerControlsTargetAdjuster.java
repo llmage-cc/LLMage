@@ -17,6 +17,8 @@ import java.util.UUID;
  * @author notgreat
  */
 public class ThatPlayerControlsTargetAdjuster extends GenericTargetAdjuster {
+    private static final long serialVersionUID = -1999898822545077073L; // save-compat pin: 1.4.63V1 corpus
+
     private final boolean owner;
 
     /**
@@ -34,8 +36,8 @@ public class ThatPlayerControlsTargetAdjuster extends GenericTargetAdjuster {
     }
 
     @Override
-    public void addDefaultTargets(Ability ability) {
-        super.addDefaultTargets(ability);
+    public void addDefaultTargets(Target firstTarget) {
+        super.addDefaultTargets(firstTarget);
         if (blueprintTarget instanceof TargetCard && !owner) {
             throw new IllegalArgumentException("DamagedPlayerControlsTargetAdjuster has TargetCard but checking for Controller instead of Owner - " + blueprintTarget);
         }

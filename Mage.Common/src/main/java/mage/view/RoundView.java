@@ -25,7 +25,7 @@ public class RoundView implements Serializable {
                 // get info of finished games from match
                 if (pair.getMatch() != null) {
                     for (GameInfo gameInfo : pair.getMatch().getGamesInfo()) {
-                        games.add(new TournamentGameView(round.getRoundNumber(), gameInfo.getMatchId(), gameInfo.getGameId(), gameInfo.getState(), gameInfo.getResult(), gameInfo.getPlayers(), gameInfo.getTableId()));
+                        games.add(new TournamentGameView(round.getRoundNumber(), pair, gameInfo));
                     }
                     if (!pair.getMatch().hasEnded()) {
                         int numberSavedGames = pair.getMatch().getGamesInfo().size();

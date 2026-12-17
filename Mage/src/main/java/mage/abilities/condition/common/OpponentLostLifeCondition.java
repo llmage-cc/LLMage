@@ -15,6 +15,7 @@ import java.util.UUID;
  * @author LevelX2
  */
 public class OpponentLostLifeCondition extends IntCompareCondition {
+    private static final long serialVersionUID = -396643221336061118L; // save-compat pin: 1.4.63V1 corpus
 
     public OpponentLostLifeCondition(ComparisonType type, int value) {
         super(type, value);
@@ -25,7 +26,7 @@ public class OpponentLostLifeCondition extends IntCompareCondition {
         int maxLostLive = 0;
         PlayerLostLifeWatcher watcher = game.getState().getWatcher(PlayerLostLifeWatcher.class);
         if (watcher != null) {
-            for (UUID opponentId : game.getOpponents(source.getControllerId())) {
+            for (UUID opponentId : game.getOpponents(source.getControllerId(), false)) {
                 int lostLive = watcher.getLifeLost(opponentId);
                 if (lostLive > maxLostLive) {
                     maxLostLive = lostLive;

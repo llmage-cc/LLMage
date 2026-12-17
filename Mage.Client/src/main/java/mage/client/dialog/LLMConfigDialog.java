@@ -179,7 +179,7 @@ public class LLMConfigDialog extends MageDialog {
         gbc.insets = new Insets(3, 6, 3, 6);
         row = 0;
 
-        chkPersonalityEnabled = new JCheckBox("", true);
+        chkPersonalityEnabled = new JCheckBox("", false); // OFF by default; opt in per seat
         chkPersonalityEnabled.addActionListener(e -> cbPersonalityName.setEnabled(chkPersonalityEnabled.isSelected()));
         addField(persPanel, gbc, row++, "Personality Enabled:", chkPersonalityEnabled);
 
@@ -472,7 +472,7 @@ public class LLMConfigDialog extends MageDialog {
         chkDeckAssessment.setSelected(config.isDeckAssessmentEnabled() != null ? config.isDeckAssessmentEnabled() : true);
         chkConcede.setSelected(config.isConcedeEnabled() != null ? config.isConcedeEnabled() : true);
         chkAskReason.setSelected(config.isAskReason() != null ? config.isAskReason() : false);
-        chkPersonalityEnabled.setSelected(config.isPersonalityEnabled() != null ? config.isPersonalityEnabled() : true);
+        chkPersonalityEnabled.setSelected(config.isPersonalityEnabled() != null ? config.isPersonalityEnabled() : false);
         String persName = config.getPersonalityName();
         cbPersonalityName.setSelectedItem(persName != null ? persName : "(auto-detect from name)");
         String botName = config.getBotName();

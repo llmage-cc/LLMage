@@ -92,7 +92,7 @@ class TamiyoFieldResearcherEffect1 extends OneShotEffect {
                 creatures.add(new MageObjectReference(uuid, game));
             }
             if (!creatures.isEmpty()) {
-                DelayedTriggeredAbility delayedAbility = new TamiyoFieldResearcherDelayedTriggeredAbility(creatures, game.getTurnNum());
+                DelayedTriggeredAbility delayedAbility = new TamiyoFieldResearcherDelayedTriggeredAbility(creatures);
                 game.addDelayedTriggeredAbility(delayedAbility, source);
             }
             return true;
@@ -105,21 +105,20 @@ class TamiyoFieldResearcherEffect1 extends OneShotEffect {
 // > If Tamiyo’s first ability targets two creatures, and both deal combat damage at the same time, the delayed triggered ability triggers twice.
 // > (2016-08-23)
 class TamiyoFieldResearcherDelayedTriggeredAbility extends DelayedTriggeredAbility implements BatchTriggeredAbility<DamagedEvent> {
+    private static final long serialVersionUID = -4028837713531538303L; // save-compat pin: 1.4.63V1 corpus
 
-    private final int startingTurn;
+
     private final List<MageObjectReference> creatures;
 
-    TamiyoFieldResearcherDelayedTriggeredAbility(List<MageObjectReference> creatures, int startingTurn) {
-        super(new DrawCardSourceControllerEffect(1, true), Duration.Custom, false);
+    TamiyoFieldResearcherDelayedTriggeredAbility(List<MageObjectReference> creatures) {
+        super(new DrawCardSourceControllerEffect(1, true), Duration.UntilYourNextTurn, false);
         this.creatures = creatures;
-        this.startingTurn = startingTurn;
         setTriggerPhrase("Until your next turn, whenever either of those creatures deals combat damage, ");
     }
 
     private TamiyoFieldResearcherDelayedTriggeredAbility(final TamiyoFieldResearcherDelayedTriggeredAbility ability) {
         super(ability);
-        this.creatures = ability.creatures;
-        this.startingTurn = ability.startingTurn;
+        this.creatures = new ArrayList<>(ability.creatures);
     }
 
     @Override
@@ -142,11 +141,6 @@ class TamiyoFieldResearcherDelayedTriggeredAbility extends DelayedTriggeredAbili
     @Override
     public boolean checkTrigger(GameEvent event, Game game) {
         return !getFilteredEvents((DamagedBatchBySourceEvent) event, game).isEmpty();
-    }
-
-    @Override
-    public boolean isInactive(Game game) {
-        return game.isActivePlayer(getControllerId()) && game.getTurnNum() != startingTurn;
     }
 
     @Override

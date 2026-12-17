@@ -45,7 +45,7 @@ flowchart LR
 | Process or artifact | Role | Default port |
 |---|---|---|
 | `Mage.Server` | Lobby, tables, matches, tournaments, replay service, plugin host | 17171 |
-| `Mage.WebProxy` | Serves the React client; one `SessionImpl` per browser socket | 8090 |
+| `Mage.WebProxy` | Serves the React client; one `SessionImpl` per browser socket (opt-in build: `-Pwebui`) | 8090 |
 | `Mage.Client` | Swing desktop client; connects to the server directly | none |
 | LLM plugin | Server-side player plugin JAR | none |
 | LLM endpoint | OpenAI-compatible chat API (default), OpenAI Responses, or Anthropic Messages | provider-defined |
@@ -138,20 +138,20 @@ sequenceDiagram
     end
 ```
 
-The priority loop:
+The priority loop first handles deterministic cases without a provider call: an empty or pass-only action list passes, and a lone land play is executed directly. If the engine rejects that land, the normal model path runs.
 
 1. `buildActionList` asks the engine what the player can do. Index `0` is always "pass priority". Playable lands, spells, and abilities follow. Skip controls and an optional concede entry are appended.
-2. `LLMGameSerializer.buildPrompt` renders the new game events since the last decision, the current board, mana sources, the player's own action history, and the numbered action list. If the board hash is unchanged, the full board section is replaced by a short marker; the stack is always rendered because it changes between priority windows.
+2. `LLMGameSerializer.buildPrompt` renders the new game events since the last decision, the current board in full, mana sources, the player's own action history, and the numbered action list. Both graveyards list every creature; non-creature names are capped at five and any remainder is counted. The retained board cursor no longer elides the board.
 3. `LLMClient.chatConversation` posts the full prompt; on a non-empty answer it stores the compact summary and the answer in history. Non-streaming responses are parsed from JSON; streaming responses are accumulated and printed without interleaving concurrent seats.
 4. The answer passes a validator. A malformed answer triggers a correction prompt with the valid range or format. A valid answer is parsed into an action index and an optional mana plan.
 5. `executeAction` calls the engine. If the engine rejects the action, the loop retries up to three times. The final attempt carries the concrete rejection reason and a "do not repeat" constraint. If the model still chooses a rejected action, the player logs a fatal error and passes priority, which keeps the match alive instead of killing it.
-6. Provider failures are handled inside `LLMClient`/`LLMPlayer`: five attempts for 429, 5xx, I/O errors, and empty answers, honoring `Retry-After` and otherwise backing off from 2 to 32 seconds. Other 4xx responses fail immediately. Empty-answer retries descend the configured reasoning-effort ladder; the last rung disables thinking so the answer gets the whole output budget. A terminal failure concedes with a recorded result rather than leaving the game hanging.
+6. Provider failures are handled inside `LLMClient`/`LLMPlayer`: five attempts for direct HTTP 429/500/502/503/504, browser-reported retryable failures, I/O errors, and empty answers, honoring direct `Retry-After` and otherwise backing off from 2 to 32 seconds. Other direct 4xx responses fail immediately. Action-list responses with reasoning but no answer channel get conservative reasoning recovery or at most one corrective prompt before the ladder continues. Empty-answer retries descend the configured reasoning-effort ladder; the last rung disables thinking. A client-key bridge timeout or absent browser session is terminal on the first attempt. Exhausted ordinary priority passes loudly; a client-key timeout or a callback without a legal pass forfeits through the engine.
 
 Every decision type uses this shape with a prompt and validator: mulligan, card and target choice, pile, mode, trigger order, replacement effect, amount, X, attackers, blockers, and sideboard. Unoverridden methods fall back to `ComputerPlayer`.
 
 ### Conversation and summarization
 
-The conversation is a rolling transcript. Each exchange stores a compact summary as the user message and the answer plus reasoning as the assistant message. Full board renders are not replayed; the current prompt carries the current state.
+The conversation is a rolling transcript. Each exchange stores a compact summary as the user message and the answer plus reasoning as the assistant message. Full board renders are not stored as history user messages; the current prompt always carries the current state.
 
 When the history crosses a configured fraction of the model's context window, `LLMClient` condenses the older exchanges into a narrative and keeps the most recent ones verbatim. The window is detected at startup from Ollama's `/api/show` or an OpenAI-compatible `/v1/models`, with a manual override when detection is impossible.
 
@@ -165,12 +165,12 @@ The engine already reports every game event through `DataCollectorServices.onGam
 flowchart LR
     I["GameImpl.informPlayers"] --> D["DataCollectorServices.onGameLog"]
     D --> C["LLMGameLogCollector"]
-    C --> L["GameState.gameLog<br/>(enabled per LLM game)"]
+    C --> L["GameState.gameLog<br/>(enabled per LLM game or saved game)"]
     L --> P["LLMGameSerializer.buildPrompt"]
     P --> M["LLM request"]
 ```
 
-`gameLogEnabled` defaults to false, so non-LLM games pay nothing. `LLMPlayer.useDeck` enables it for the game. The prompt keeps a cursor into the log and reads only new entries; a rollback truncates the log and bumps a truncation epoch, and the cursor is re-derived against that epoch so re-played events are shown again. A board hash provides a second cursor for the board section. The player's own action history is kept separately in `selfLog`, capped at 1,000 entries.
+`gameLogEnabled` defaults to false. `LLMPlayer.useDeck` enables it for LLM-seated games, and `GameController` enables it for every game when `saveGameActivated` is true so saved replays carry the Game Log. The prompt keeps a cursor into the log and reads only new entries; a rollback truncates the log and bumps a truncation epoch, and the cursor is re-derived against that epoch so re-played events are shown again. A board hash provides a second cursor for the board section. The player's own action history is kept separately in `selfLog`, capped at 1,000 entries.
 
 ## The web proxy
 
@@ -191,7 +191,7 @@ For browser-key seats the server holds no key. `LLMBridgeRegistry` blocks on a r
 
 ## Build seams
 
-The web proxy is one tree with three flavors:
+The proxy module is opt-in: `-Pwebui` adds `Mage.WebProxy` to the Maven reactor, and `-Pllmage` / `-Pstock` select the flavor when it is built. The web proxy is one tree with three flavors:
 
 | Flavor | Jar source root | Manifest | Frontend | `/llm-relay` |
 |---|---|---|---|---|

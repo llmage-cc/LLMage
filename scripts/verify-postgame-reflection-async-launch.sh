@@ -31,7 +31,7 @@ PROXY_PORT=8181
 MOCK_PORT=18281
 DB_SRC=/tmp/xmage-cards-db/cards.h2.mv.db
 DB_WARM=/tmp/llm-reflection-db/cards.h2.mv.db
-H2="$HOME/.m2/repository/com/h2database/h2/1.4.197/h2-1.4.197.jar"
+H2="$HOME/.m2/repository/com/h2database/h2/2.5.252/h2-2.5.252.jar"
 
 MOCK_STALL_REFLECTION_SECONDS="${MOCK_STALL_REFLECTION_SECONDS:-}"
 PLUGIN_JAR="${PLUGIN_JAR:-$REPO/Mage.Server/release/plugins/mage-player-llm-$VERSION.jar}"
@@ -42,11 +42,32 @@ PLUGIN_JAR="${PLUGIN_JAR:-$REPO/Mage.Server/release/plugins/mage-player-llm-$VER
 [ -r "$REPO/Mage.WebProxy/target/mage-web-proxy-$VERSION.jar" ] || { echo "FAIL: proxy jar not built" >&2; exit 1; }
 [ -d "$REPO/Mage.WebProxy/web/frontend" ] || { echo "FAIL: frontend not built" >&2; exit 1; }
 [ -r "$H2" ] || { echo "FAIL: h2 jar not found: $H2" >&2; exit 1; }
-if [ ! -r "$DB_WARM" ]; then
-    mkdir -p "$(dirname "$DB_WARM")"
-    [ -r "$DB_SRC" ] || { echo "FAIL: staged cards DB not found: $DB_SRC" >&2; exit 1; }
-    cp "$DB_SRC" "$DB_WARM"
+# BEGIN H2 FORMAT-3 CACHE GUARD
+# Warm cards files are derived caches, not persistent data. Discard an old or
+# unknown warm cache, and seed only from a format-3 source. Never copy format 1
+# into a 2.x runtime; rebuild it through the server's card repository instead.
+h2_cards_format3() {
+    local header
+    [ -r "$1" ] || return 1
+    header="$(head -c 200 "$1" 2>/dev/null | tr -c '[:print:]' '.')"
+    [[ "$header" == *"format:3"* ]]
+}
+if [ -e "$DB_WARM" ] && ! h2_cards_format3 "$DB_WARM"; then
+    echo "Discarding legacy/unknown derived cards cache: $DB_WARM"
+    rm -f -- "$DB_WARM" "${DB_WARM%.mv.db}.trace.db" || { echo 'FAIL: cannot discard old cards cache' >&2; exit 1; }
 fi
+if [ ! -r "$DB_WARM" ]; then
+    mkdir -p "$(dirname "$DB_WARM")" || exit 1
+    [ -r "$DB_SRC" ] || { echo "FAIL: staged cards DB not found: $DB_SRC" >&2; exit 1; }
+    if ! h2_cards_format3 "$DB_SRC"; then
+        echo 'FAIL: derived cards source is not H2 format 3; rebuild it offline through the H2 2.5.252 server before launching' >&2
+        echo '  In a disposable data copy remove only cards.h2.mv.db/.trace.db and start that copy once; never open the 1.4.x source with 2.x.' >&2
+        exit 1
+    fi
+    cp "$DB_SRC" "$DB_WARM" || { echo 'FAIL: cannot seed format-3 cards cache' >&2; exit 1; }
+fi
+h2_cards_format3 "$DB_WARM" || { echo 'FAIL: warm cards cache is not H2 format 3' >&2; exit 1; }
+# END H2 FORMAT-3 CACHE GUARD
 
 echo "=== STAGE ASSEMBLY (plugin=$(basename "$PLUGIN_JAR") stall='${MOCK_STALL_REFLECTION_SECONDS:-off}') ==="
 for p in $SERVER_PORT $SECONDARY_PORT $PROXY_PORT $MOCK_PORT; do

@@ -8,11 +8,14 @@ upstream MIT licence) and [NOTICE](NOTICE). Verbatim licence texts live in
 
 ## How this file is maintained
 
-- Inventory date: **2026-10-18**.
+- Inventory date: **2026-10-18**; last revised **2026-12-16** (dependency
+  version refreshes, the `bcprov-jdk18on`, `shiro-core` and `commons-beanutils`
+  entries, and a fresh POM parse).
 - Basis: the release tree of the initial public commit. All 43 module POMs were
-  read (64 external dependency declarations, 54 distinct `group:artifact` pairs),
-  together with the three assembly descriptors, the WebProxy package and
-  `git ls-files` for every asset path named here.
+  read (66 external dependency declarations, 52 distinct `group:artifact` pairs;
+  78 / 55 including `dependencyManagement`, 79 / 56 including plugin dependency
+  declarations), together with the three assembly descriptors, the WebProxy
+  package and `git ls-files` for every asset path named here.
 - Every repository path named in this file exists in that tree. Counts were
   produced with `git ls-files` and by parsing the POMs, not copied from prose.
 - Rule: a change that adds, removes or upgrades a third-party component updates
@@ -128,7 +131,7 @@ one relied on here).
 
 | Artifact | Version | Used by |
 |---|---|---|
-| `com.h2database:h2` | 1.4.197 | server (runtime) |
+| `com.h2database:h2` | 2.5.252 | server and Mage.WebProxy (runtime) |
 
 ### EPL-2.0 or Apache-2.0
 
@@ -166,14 +169,27 @@ older JAXB artifacts above are CDDL/GPL dual-licensed.
 Every other external artifact is Apache-2.0, MIT, BSD, ISC or public domain.
 That set includes `gson`, `guava`, `protobuf-java`, `ormlite-jdbc`, `forms_rt`,
 `forms`, `concurrent` (public domain), `log4j`, `truevfs-profile-base`,
-`commons-compress`, `commons-lang3`, `shiro-core`, `batik-transcoder`, `jetlang`,
+`commons-compress`, `commons-lang3`, `batik-transcoder`, `jetlang`,
 `jsoup`, `prettytime`, `reflections`, `slf4j-reload4j`, `unbescape` and
 `sqlite-jdbc`. No AGPL-licensed and no proprietary artifact is bundled.
+
+Three runtime artifacts are listed separately because they were missing from the
+original inventory or named only in passing:
+
+| Artifact | Version | Licence | Used by |
+|---|---|---|---|
+| `org.bouncycastle:bcprov-jdk18on` | 1.87 | Bouncy Castle Licence (MIT-style) | server runtime, pulled in by `shiro-crypto-hash` |
+| `org.apache.shiro:shiro-core` | 2.2.1 | Apache-2.0 | server |
+| `commons-beanutils:commons-beanutils` | 1.11.0 | Apache-2.0 | server runtime, pulled in by `shiro-config-ogdl` |
+
+`bcprov-jdk18on` is pinned in the root `pom.xml` because the `shiro-crypto-hash`
+2.x path pulls BouncyCastle; `shiro-core` is declared by `Mage.Server`, and
+`commons-beanutils` is pinned there because `shiro-config-ogdl` pulls it.
 
 Test-scope only, not shipped in any runtime archive: `junit:junit` 4.13.2
 (EPL-1.0), `org.junit.jupiter:junit-jupiter` 5.8.1 and
 `org.junit.vintage:junit-vintage-engine` 5.8.1 (EPL-2.0),
-`org.assertj:assertj-core` 3.21.0 (Apache-2.0) and
+`org.assertj:assertj-core` 3.27.7 (Apache-2.0) and
 `me.fabriciorby:maven-surefire-junit5-tree-reporter` 1.2.1 (Apache-2.0).
 
 ## Vendored Maven artifacts
@@ -228,11 +244,14 @@ retains only the embedded Font Awesome notice.
 
 ## Card data (Scryfall)
 
-- `Utils/mtg-cards-data.txt` and `Utils/mtg-sets-data.txt` are generated from
-  the **Scryfall** API (https://scryfall.com) by
-  `Utils/mtg-cards-data-scryfall.py`. Card data provided by Scryfall; used
-  under their API terms (https://scryfall.com/docs/api), which permit free use
-  in Magic software and prohibit paywalling access to the data.
+- `Utils/mtg-cards-data.txt` is generated from the **Scryfall** API
+  (https://scryfall.com) by `Utils/mtg-cards-data-scryfall.py`. Card data
+  provided by Scryfall; used under their API terms
+  (https://scryfall.com/docs/api), which permit free use in Magic software and
+  prohibit paywalling access to the data.
+- `Utils/mtg-sets-data.txt` is an input to the Utils scripts (for example
+  `Utils/check-set-printings.py`), not an output of
+  `Utils/mtg-cards-data-scryfall.py`; the repository contains no writer for it.
 - `Mage/src/main/resources/scryfall-name-map.json` and
   `Mage/src/main/resources/scryfall-token-map.json` are fork-generated lookup
   maps derived from Scryfall bulk card data: card name to Scryfall card UUID,
@@ -336,6 +355,7 @@ comes forward, this file will be updated:
 `LICENSE.txt`, `NOTICE`, this file and the `LICENSES/` directory are placed at
 the root of every distribution archive — the client, server and console zips
 built from each module's assembly descriptor, and the WebProxy package
-(the jar's target directory, next to the copied dependency lib directory). The
-WebProxy jar is also shipped inside the server's plugins directory by the
-deploy script, with the same notices alongside the server archive.
+(the jar's target directory, next to the copied dependency lib directory). When
+the opt-in legacy WebProxy is staged (`XMAGE_WEBUI=1 scripts/deploy-release.sh`),
+its jar is also shipped inside the server's plugins directory, with the same
+notices alongside the server archive.

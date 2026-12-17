@@ -183,12 +183,12 @@ public class WebProxyClient implements MageClient {
      * Record attachment to a live game at the earliest moment the proxy knows it:
      * the successful rejoin (WebProxySession.handleRejoinGame), NOT the server's
      * re-sent GAME_INIT. That callback is held client-side until the connect flow
-     * completes (measured ~2 s in the F-REJOIN-2 repro), and the WS-close
+     * completes (measured ~2 s in the two-browser repro), and the WS-close
      * keep-alive decision in WebProxySession.cleanup() reads this field. A close
      * inside that window with a still-null id disconnects HARD
      * (keepSession=false): the server sees DisconnectedByUser, removes the seat
      * and concedes the match, and every later reconnect finds no rejoinable game
-     * — only lobby frames, forever (F-REJOIN-2, two-browser repro 2026-09-27).
+     * — only lobby frames, forever (reproduced with two browsers).
      */
     public void setCurrentGameId(UUID gameId) {
         currentGameId = gameId;
@@ -1429,11 +1429,11 @@ public class WebProxyClient implements MageClient {
             msg.put("matchInfo", gev.getMatchInfo() != null ? gev.getMatchInfo() : "");
             msg.put("additionalInfo", gev.getAdditionalInfo() != null ? gev.getAdditionalInfo() : "");
             // Why the game ended for the viewer's own seat (GameEndReason values:
-            // "llm_failure" | "concede" | "timeout" | "idle" | "quit" | "unknown";
-            // null for a watcher, who has no seat). ADDITIVE and rich-branch-only:
-            // the partial GAME_OVER payload below carries no view at all, and an
-            // older server omits the key — the frontend's 2-seat log-line
-            // heuristic stays the fallback for that case.
+            // "llm_failure" | "seat_disconnected" | "concede" | "timeout" | "idle" |
+            // "quit" | "unknown"; null for a watcher, who has no seat). ADDITIVE
+            // and rich-branch-only: the partial GAME_OVER payload below carries no
+            // view at all, and an older server omits the key — the frontend's 2-seat
+            // log-line heuristic stays the fallback for that case.
             msg.put("endReason", gev.getEndReason());
             // Game + match duration windows (epoch ms, null when unknown) — the desktop
             // GameEndDialog's Statistics tab shows both (GameEndDialog.java:66-73,

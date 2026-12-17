@@ -28,6 +28,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public final class VengefulStrangler extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = 4414440031374343123L; // save-compat pin: 1.4.63V1 corpus
 
     private static final FilterPermanent filter
             = new FilterCreatureOrPlaneswalkerPermanent("creature or planeswalker an opponent controls");
@@ -107,7 +108,7 @@ class VengefulStranglerEffect extends OneShotEffect {
         }
 
         game.getState().setValue(TransformingDoubleFacedCard.VALUE_KEY_ENTER_TRANSFORMED + source.getSourceId() + card.getZoneChangeCounter(game), Boolean.TRUE);
-        game.getState().setValue("attachTo:" + card.getOtherSide().getId(), permanent);
+        AttachEffect.setAttachTo(game, card.getOtherSide().getId(), permanent);
         if (controller.moveCards(card, Zone.BATTLEFIELD, source, game)) {
             permanent.addAttachment(card.getOtherSide().getId(), source, game);
         }

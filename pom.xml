@@ -5,7 +5,7 @@
 
     <groupId>org.mage</groupId>
     <artifactId>mage-root</artifactId>
-    <version>1.4.62</version>
+    <version>1.4.63</version>
     <packaging>pom</packaging>
     <name>Mage Root</name>
     <description>Mage Root POM</description>
@@ -17,7 +17,7 @@
         <root.dir>${project.basedir}</root.dir>
 
         <!-- TODO: research and optimize version in modules (version change for modules and server configs must be changeable by one line instead perl script -->
-        <mage-version>1.4.62</mage-version>
+        <mage-version>1.4.63</mage-version>
         <argLine>-Dfile.encoding=UTF-8</argLine>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.build.timestamp.format>yyyy-MM-dd'T'HH:mm:ss'Z'</maven.build.timestamp.format>
@@ -243,7 +243,7 @@
         <module>Mage.Server</module>
         <module>Mage.Sets</module>
         <module>Mage.Client</module>
-        <module>Mage.WebProxy</module>
+        <!-- Legacy web UI (Mage.WebProxy) is opt-in: build with -Pwebui. -->
         <module>Mage.Plugins</module>
         <module>Mage.Server.Plugins</module>
         <module>Mage.Server.Console</module>
@@ -290,10 +290,14 @@
         </dependency>
         <dependency>
             <!-- database support - H2 db engine (main db) -->
-            <!-- WARNING, do not update db engine (stable: 1.4.197) cause compatibility issues, see https://github.com/h2database/h2database/issues/2078 -->
+            <!-- 2.x: the previous 1.4.197 pin carries CVE-2021-42392 (H2 Console RCE) and
+                 CVE-2022-23221 (JNDI class loading). H2 2.x cannot open 1.4.x database
+                 files: migrate existing account databases with scripts/migrate-h2-db.sh
+                 and let the derived cards database rebuild (clean/public operator guide,
+                 "Upgrading an existing H2 database"). -->
             <groupId>com.h2database</groupId>
             <artifactId>h2</artifactId>
-            <version>1.4.197</version>
+            <version>2.5.252</version>
             <scope>runtime</scope>
         </dependency>
 
@@ -357,7 +361,7 @@
                 <!-- extended lib from google (collections, io, etc) -->
                 <groupId>com.google.guava</groupId>
                 <artifactId>guava</artifactId>
-                <version>33.4.8-jre</version>
+                <version>33.7.2-jre</version>
             </dependency>
             <dependency>
                 <!-- escape/unescape html in texts -->
@@ -378,11 +382,40 @@
                 <version>3.18.0</version>
             </dependency>
             <dependency>
+                <groupId>commons-beanutils</groupId>
+                <artifactId>commons-beanutils</artifactId>
+                <version>1.11.0</version>
+            </dependency>
+            <dependency>
                 <!-- scraping lib to download and parse html/symbols/images/svg -->
                 <groupId>org.jsoup</groupId>
                 <artifactId>jsoup</artifactId>
-                <version>1.21.2</version>
+                <version>1.23.2</version>
+            </dependency>
+            <dependency>
+                <!-- shiro-crypto-hash (2.x) pulls BouncyCastle; 1.84 carries
+                     CVE-2026-8763 (CRITICAL) / CVE-2026-13506 (HIGH), fixed 1.85. -->
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcprov-jdk18on</artifactId>
+                <version>1.87</version>
             </dependency>
         </dependencies>
     </dependencyManagement>
+
+    <profiles>
+        <!--
+            Legacy web UI (Mage.WebProxy: Jetty proxy + React frontend) is opt-in
+            and not part of the default reactor. The deployed web client is the
+            separate LLMage-Nexus client. Build the legacy proxy explicitly:
+                mvn -Pwebui -Pllmage -pl Mage.WebProxy -am install -DskipTests
+            It remains buildable for the stock/official-server artifact, the
+            desktop package and the local dev rig.
+        -->
+        <profile>
+            <id>webui</id>
+            <modules>
+                <module>Mage.WebProxy</module>
+            </modules>
+        </profile>
+    </profiles>
 </project>

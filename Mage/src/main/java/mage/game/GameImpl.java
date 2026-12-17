@@ -108,6 +108,12 @@ public abstract class GameImpl implements Game {
     private static final String UNIT_TESTS_ERROR_TEXT = "Error in unit tests";
     private static final Logger logger = Logger.getLogger(GameImpl.class);
 
+    // Board-freshness push throttle: at most one battlefield-change update per this interval
+    // per game; a still-pending change is force-flushed before priority can block
+    // Full GameViews cost
+    // 200-800 KB per session, so bursts must be coalesced.
+    private static final long BOARD_UPDATE_MIN_INTERVAL_NANOS = 200_000_000L; // 200 ms
+
     private transient Object customData; // temporary data, used in AI simulations
     private transient Player losingPlayer; // temporary data, used in AI simulations
 
@@ -179,6 +185,11 @@ public abstract class GameImpl implements Game {
     private transient int lastNumberOfAbilitiesOnTheStack; // used to check how long no new ability was put to stack
     private transient List<Integer> lastPlayersLifes = null; // if life is going down, it's no infinite loop
     private transient final LinkedList<UUID> stackObjectsCheck = new LinkedList<>(); // used to check if different sources used the stack
+
+    // board-freshness push state (temporary data, do not copy): epoch already delivered by the
+    // last table UPDATE and the last push time, see fireBoardUpdateIfNeeded
+    private transient int lastPushedBattlefieldEpoch = 0;
+    private transient long lastBoardUpdatePushNanos = 0;
 
     // temporary store for income concede commands, don't copy
     private final LinkedList<UUID> concedingPlayers = new LinkedList<>();
@@ -265,6 +276,12 @@ public abstract class GameImpl implements Game {
         this.lastNumberOfAbilitiesOnTheStack = game.lastNumberOfAbilitiesOnTheStack;
         this.lastPlayersLifes = game.lastPlayersLifes;
         this.stackObjectsCheck = game.stackObjectsCheck;
+         */
+
+        // board-freshness push state, no need to copy (a simulation has no clients):
+        /*
+        this.lastPushedBattlefieldEpoch = game.lastPushedBattlefieldEpoch;
+        this.lastBoardUpdatePushNanos = game.lastBoardUpdatePushNanos;
          */
     }
 
@@ -1756,18 +1773,44 @@ public abstract class GameImpl implements Game {
      */
     @Override
     public void endWithTechnicalWinner(String reason) {
+        endWithTechnicalWinner(reason, null);
+    }
+
+    /**
+     * End game on critical error with the winner, leaving one known dead seat
+     * out of the choice.
+     * <p>
+     * A seat that lost its connection never wins a game that ended because its
+     * connection was gone (settled contract): with two seats the opponent
+     * is the winner whatever the life totals, and with more seats the remaining
+     * ones are ranked by life, then priority time left, then random. A
+     * {@code null} id keeps the old rule, for a critical error that names no
+     * seat. The end REASON is not chosen here: the caller stamps
+     * {@link GameEndReason#SEAT_DISCONNECTED} for a dead connection, and
+     * {@link GameEndReason#TECHNICAL_ERROR} (set below) for every other error.
+     * <p>
+     * Method addition only: {@code GameImpl} keeps its pinned serialVersionUID,
+     * no field changes, so existing .game saves still deserialize.
+     */
+    @Override
+    public void endWithTechnicalWinner(String reason, UUID disconnectedPlayerId) {
         if (state.isGameOver()) {
             return;
         }
 
-        // find a winner
+        // find a winner; the seat that lost its connection is not a candidate
         List<Player> candidates = state.getPlayers().values().stream()
                 .filter(Player::isInGame)
+                .filter(player -> !player.getId().equals(disconnectedPlayerId))
                 .collect(Collectors.toList());
         String decidedBy;
         if (candidates.isEmpty()) {
-            candidates = new ArrayList<>(state.getPlayers().values());
-            decidedBy = "random from all players, nobody is in game";
+            candidates = state.getPlayers().values().stream()
+                    .filter(player -> !player.getId().equals(disconnectedPlayerId))
+                    .collect(Collectors.toList());
+            decidedBy = disconnectedPlayerId == null
+                    ? "random from all players, nobody is in game"
+                    : "random from all players, nobody but the disconnected seat is in game";
         } else if (candidates.size() == 1) {
             decidedBy = "last player in game";
         } else {
@@ -1965,6 +2008,9 @@ public abstract class GameImpl implements Game {
                                     resetLKI();
                                 }
                                 saveState(false);
+                                // trailing flush: a board change must not stay pending when the
+                                // game thread can block in priority() below or leave the loop
+                                fireBoardUpdateIfNeeded(true);
                                 if (isPaused() || checkIfGameIsOver()) {
                                     return;
                                 }
@@ -1976,8 +2022,10 @@ public abstract class GameImpl implements Game {
                                     }
                                     getState().handleSimultaneousEvent(this); // needed here to handle triggers e.g. from paying costs like sacrificing a creatures before LKIShort is cleared
                                     applyEffects();
+                                    fireBoardUpdateIfNeeded(false);
                                 }
                                 if (isPaused()) {
+                                    fireBoardUpdateIfNeeded(true);
                                     return;
                                 }
                             }
@@ -1985,6 +2033,8 @@ public abstract class GameImpl implements Game {
                         }
                         resetShortLivingLKI();
                         resuming = false;
+                        // trailing flush before the loop can pause/end with a pending change
+                        fireBoardUpdateIfNeeded(true);
                         if (isPaused() || checkIfGameIsOver()) {
                             return;
                         }
@@ -2001,6 +2051,7 @@ public abstract class GameImpl implements Game {
                                 break;
                             } else {
                                 resetLKI();
+                                fireBoardUpdateIfNeeded(true);
                                 return;
                             }
                         }
@@ -2348,6 +2399,10 @@ public abstract class GameImpl implements Game {
 
         // if it was no copy of copy take the target itself
         if (newBluePrint == null) {
+            if (copyFromPermanent.isCopy() && copyFromPermanent.getCopyFrom() instanceof Permanent) {
+                // copy effect is no longer active (e.g. source is LKI), use the original copy link
+                copyFromPermanent = (Permanent) copyFromPermanent.getCopyFrom();
+            }
             newBluePrint = copyFromPermanent.copy();
 
             // reset to original characteristics
@@ -2721,14 +2776,12 @@ public abstract class GameImpl implements Game {
         );
         Set<Card> copiedCardsToRemove = new HashSet<>();
         for (Card copiedCard : allCopiedCards) {
-            UUID copiedCardId = copiedCard.getMainCard().getId();
-            UUID persistentCopySource = state.getPersistentCardCopySource(copiedCardId);
-            if (persistentCopySource != null) {
-                // Persistent copies opt out of 704.5e only while their registered source remains.
-                if (getPermanent(persistentCopySource) != null) {
-                    continue;
-                }
-                state.stopKeepingCardCopy(copiedCardId);
+            // 722.3c
+            // This copy remains in exile for as long as the prepared permanent remains on the battlefield and has
+            // the prepared designation. This is an exception to rule 704.5e.
+            if (copiedCard instanceof PreparedSpellCopy
+                    && ((PreparedSpellCopy) copiedCard).getPreparedPermanent(this) != null) {
+                continue;
             }
             // 1. Zone must be checked from main card only cause mdf parts can have different zones
             //    (one side on battlefield, another side on outside)
@@ -2884,7 +2937,8 @@ public abstract class GameImpl implements Game {
             }
             if (perm.isPlaneswalker(this)) {
                 //20091005 - 704.5i
-                if (perm.getCounters(this).getCount(CounterType.LOYALTY) == 0) {
+                if (perm.getCounters(this).getCount(CounterType.LOYALTY) == 0
+                        && perm.zeroLoyaltyRuleApplies()) {
                     if (movePermanentToGraveyardWithInfo(perm, "SBA: planeswalker has loyalty 0")) {
                         somethingHappened = true;
                         continue;
@@ -3476,8 +3530,50 @@ public abstract class GameImpl implements Game {
         }
         makeSureCalledOutsideLayerEffects();
         tableEventSource.fireTableEvent(EventType.UPDATE, null, this);
+        // the pushed GameView already contains the current battlefield - remember it so the
+        // board-freshness path doesn't push the same state again, see fireBoardUpdateIfNeeded
+        lastPushedBattlefieldEpoch = getState().getBattlefield().getChangeEpoch();
         getState().clearLookedAt();
         getState().clearRevealed();
+    }
+
+    /**
+     * Board-freshness push.
+     * <p>
+     * A permanent entering/leaving the battlefield used to reach the clients only at the next
+     * turn start, stack resolution, undo or rollback, so a bot's land play stayed invisible until
+     * its next priority action. The battlefield change epoch (see Battlefield) makes that
+     * detectable; the game thread calls this after an action and before priority is handed out.
+     * <p>
+     * Throttled per game (BOARD_UPDATE_MIN_INTERVAL_NANOS) to coalesce bursts. A still-pending
+     * change is flushed with {@code force = true} right before the game thread can block in
+     * {@link Player#priority(Game)} or leave the priority loop, so a board change is never left
+     * waiting behind a thinking bot or an idle human. The rate limit therefore coalesces the
+     * permanent changes of a single action; every priority window that did change the board
+     * still gets one update, which is the visibility contract this fix establishes.
+     * <p>
+     * Deliberately narrower than {@link #fireUpdatePlayersEvent()}: it does NOT clear
+     * lookedAt/revealed. Those windows end when all players pass priority (see PlayerImpl
+     * lookAtCards/revealCards), not when a permanent enters or leaves, so clearing them here
+     * would cut a look-at/reveal short. The rejected alternative was to reuse
+     * fireUpdatePlayersEvent() and accept that regression.
+     */
+    private void fireBoardUpdateIfNeeded(boolean force) {
+        if (simulation) {
+            return;
+        }
+        int epoch = getState().getBattlefield().getChangeEpoch();
+        if (epoch == lastPushedBattlefieldEpoch) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (!force && now - lastBoardUpdatePushNanos < BOARD_UPDATE_MIN_INTERVAL_NANOS) {
+            return;
+        }
+        lastPushedBattlefieldEpoch = epoch;
+        lastBoardUpdatePushNanos = now;
+        makeSureCalledOutsideLayerEffects();
+        tableEventSource.fireTableEvent(EventType.UPDATE, null, this);
     }
 
     @Override

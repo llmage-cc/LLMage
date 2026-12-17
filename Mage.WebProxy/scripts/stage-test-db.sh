@@ -3,7 +3,7 @@
 #
 # Why this exists (both traps measured 2026-09-24 on a fresh clone):
 #
-# 1. `mvn test -pl Mage.WebProxy` runs with CWD = Mage.WebProxy/, and DeckLoaderTest
+# 1. `mvn -Pwebui test -pl Mage.WebProxy` runs with CWD = Mage.WebProxy/, and DeckLoaderTest
 #    resolves [SET:NUM] codes through the real card DB at ./db/cards.h2. A missing or
 #    EMPTY staging DB makes findCard return null, the name-vs-code check is skipped
 #    by design (see DeckLoaderTest), and three rejection tests fail:
@@ -26,9 +26,21 @@ REPO="$(cd "$MODULE/.." && pwd)"
 SRC="${1:-$REPO/db/cards.h2.mv.db}"
 [ -r "$SRC" ] || { echo "FATAL: source cards DB not found: $SRC" >&2; exit 1; }
 
-H2="$(ls "$MODULE"/target/lib/h2-*.jar 2>/dev/null | sort -V | tail -1 || true)"
-[ -n "$H2" ] || H2="$(ls "$HOME"/.m2/repository/com/h2database/h2/1.4.197/h2-*.jar 2>/dev/null | sort -V | tail -1 || true)"
-[ -n "$H2" ] || { echo "FATAL: h2 jar not found (looked in $MODULE/target/lib and ~/.m2) — run a maven build first" >&2; exit 1; }
+# Cards are derived data, but a 1.4.x file cannot be staged into the 2.5.252
+# runtime. Classify before touching the destination or invoking Java.
+SRC_HEAD="$(head -c 200 "$SRC" 2>/dev/null | tr -c '[:print:]' '.')"
+case "$SRC_HEAD" in
+    *"format:3"*) ;;
+    *"format:1"*|*"format:2"*)
+        echo "FATAL: source cards DB uses a legacy H2 write format; never copy/open it with 2.5.252" >&2
+        echo "Rebuild the derived cards DB through the server: keep persistent DBs, remove only cards.h2.mv.db/.trace.db in an offline copy, start that copy once under 2.5.252, then stage its format-3 cards file." >&2
+        exit 1 ;;
+    *) echo "FATAL: unrecognised cards DB format; rebuild this derived data through the H2 2.5.252 server before staging" >&2; exit 1 ;;
+esac
+
+H2="$MODULE/target/lib/h2-2.5.252.jar"
+[ -r "$H2" ] || H2="$HOME/.m2/repository/com/h2database/h2/2.5.252/h2-2.5.252.jar"
+[ -r "$H2" ] || { echo "FATAL: pinned h2-2.5.252.jar not found (looked in $MODULE/target/lib and ~/.m2) — run a maven build first" >&2; exit 1; }
 
 # The jar the tests actually load: the installed artifact in ~/.m2. `mvn -pl` resolves
 # dependencies from the local repo, not the reactor, so this is the manifest JarVersion

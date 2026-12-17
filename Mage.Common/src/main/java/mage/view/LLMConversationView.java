@@ -22,6 +22,7 @@ public class LLMConversationView implements Serializable {
     // Streaming state — non-null means a request is in progress
     public boolean streaming;
     public String streamingReasoning;
+    public boolean streamingReasoningSummarized;
     public String streamingContent;
     public long streamingStartedAt;
 
@@ -47,6 +48,7 @@ public class LLMConversationView implements Serializable {
         private static final long serialVersionUID = 2L;
         public final String role;
         public final String content;
+        public boolean reasoningSummarized;
 
         // Per-exchange metadata (null on system messages and format-correction exchanges)
         public String promptType;     // "priority", "attackers", "blockers", "target", etc.

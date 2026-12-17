@@ -155,6 +155,8 @@ public class ThousandYearStormTest extends CardTestPlayerBase {
 
     @Test
     public void test_OwnCounts() {
+        // The test player's choice list is positional across the whole test: each copy batch's
+        // "keep all targets" answer must stay immediately before that group's per-copy answers.
         addCard(Zone.BATTLEFIELD, playerA, "Mountain", 5);
         addCard(Zone.HAND, playerA, "Lightning Bolt", 10);
         //
@@ -183,11 +185,13 @@ public class ThousandYearStormTest extends CardTestPlayerBase {
         setChoice(playerA, false); // change target for copy 1
         // 2
         castSpell(1, PhaseStep.DECLARE_ATTACKERS, playerA, "Lightning Bolt", playerB);
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, false); // change target for copy 1
         setChoice(playerA, false); // change target for copy 2
         checkLife("2x copy", 1, PhaseStep.END_COMBAT, playerB, startLife - 3 - 3 * 2 - 3 * 3);
         // 3
         castSpell(1, PhaseStep.POSTCOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, false); // change target for copy 1
         setChoice(playerA, false); // change target for copy 2
         setChoice(playerA, false); // change target for copy 3
@@ -205,6 +209,7 @@ public class ThousandYearStormTest extends CardTestPlayerBase {
         checkLife("3. 1x copy", 3, PhaseStep.END_COMBAT, playerB, startLife - 3 - 3 * 2);
         // after storm 2x
         castSpell(3, PhaseStep.POSTCOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, false); // change target for copy 1
         setChoice(playerA, false); // change target for copy 2
         checkLife("3. 2x copy", 3, PhaseStep.END_TURN, playerB, startLife - 3 - 3 * 2 - 3 * 3);

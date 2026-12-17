@@ -30,7 +30,18 @@ import java.util.stream.Collectors;
  */
 public abstract class StackObjectImpl implements StackObject {
 
+    // save-compat pin: scripts/serial-uid-manifest.txt must stay byte-identical for .game replays.
+    private static final long serialVersionUID = -7233778271363011769L;
+
     protected boolean targetChanged; // for Psychic Battle
+
+    /**
+     * Set while a batch of copies is being created: true when the controller
+     * answered "Keep all targets", so every copy keeps the original's targets
+     * and no per-copy retarget question is asked. Transient: game snapshots are
+     * taken at priority, never mid-resolution, so it can never reach a save.
+     */
+    protected transient boolean keepAllTargetsForCopyBatch;
 
     @Override
     public void createCopyOnStack(Game game, Ability source, UUID newControllerId, boolean chooseNewTargets) {
@@ -161,9 +172,16 @@ public abstract class StackObjectImpl implements StackObject {
         if (game.replaceEvent(gameEvent)) {
             return;
         }
-        Iterator<MageObjectReferencePredicate> newTargetTypeIterator = new NewTargetTypeIterator(game, newControllerId, gameEvent.getAmount(), applier);
-        for (int i = 0; i < gameEvent.getAmount(); i++) {
-            createSingleCopy(newControllerId, applier, newTargetTypeIterator.next(), game, source, chooseNewTargets);
+        boolean previousKeepAllTargets = keepAllTargetsForCopyBatch;
+        try {
+            keepAllTargetsForCopyBatch = false;
+            askKeepAllTargetsForBatch(game, source, newControllerId, chooseNewTargets, applier, gameEvent.getAmount());
+            Iterator<MageObjectReferencePredicate> newTargetTypeIterator = new NewTargetTypeIterator(game, newControllerId, gameEvent.getAmount(), applier);
+            for (int i = 0; i < gameEvent.getAmount(); i++) {
+                createSingleCopy(newControllerId, applier, newTargetTypeIterator.next(), game, source, chooseNewTargets);
+            }
+        } finally {
+            keepAllTargetsForCopyBatch = previousKeepAllTargets;
         }
         Player player = game.getPlayer(newControllerId);
         if (player == null) {
@@ -176,6 +194,60 @@ public abstract class StackObjectImpl implements StackObject {
     }
 
     /**
+     * One labelled yes/no question per batch of copies, before any copy is made.
+     * "Keep all targets" (YES) keeps every copy's targets and suppresses the
+     * per-copy retarget question for this batch; "Choose targets for the copies"
+     * (NO) keeps the existing per-copy choice. Single copies, applier-driven
+     * batches, untargeted objects and simulations are untouched.
+     */
+    private void askKeepAllTargetsForBatch(Game game, Ability source, UUID newControllerId,
+                                           boolean chooseNewTargets, StackObjectCopyApplier applier, int amount) {
+        if (!chooseNewTargets || applier != null || game.isSimulation() || amount < 2 || !hasChosenTargets()) {
+            return;
+        }
+        Player controller = game.getPlayer(newControllerId);
+        if (controller == null) {
+            return;
+        }
+        keepAllTargetsForCopyBatch = controller.chooseUse(
+                Outcome.Copy,
+                "Keep all targets for the " + CardUtil.numberToText(amount, "a") + " copies of " + getName() + "?",
+                null,
+                "Keep all targets",
+                "Choose targets for the copies",
+                source,
+                game);
+    }
+
+    /**
+     * Whether the per-copy retarget path has anything to ask about: at least one
+     * real (non-"not target") target with a chosen target. Mirrors the target walk
+     * of {@link #canTarget(Game, UUID)}.
+     */
+    private boolean hasChosenTargets() {
+        Abilities<Ability> objectAbilities = new AbilitiesImpl<>();
+        if (this instanceof Spell) {
+            objectAbilities.addAll(((Spell) this).getSpellAbilities());
+        } else {
+            objectAbilities.add(getStackAbility());
+        }
+        for (Ability ability : objectAbilities) {
+            for (UUID modeId : ability.getModes().getSelectedModes()) {
+                Mode mode = ability.getModes().get(modeId);
+                if (mode == null) {
+                    continue;
+                }
+                for (Target target : mode.getTargets()) {
+                    if (!target.isNotTarget() && !target.getTargets().isEmpty()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
      * Choose new targets for a stack Object
      *
      * @param game
@@ -184,6 +256,15 @@ public abstract class StackObjectImpl implements StackObject {
      */
     public boolean chooseNewTargets(Game game, UUID playerId) {
         return chooseNewTargets(game, playerId, false, false, null);
+    }
+
+    @Override
+    public boolean chooseNewTargets(Game game, UUID targetControllerId, boolean forceChange, boolean onlyOneTarget,
+                                    Predicate<MageItem> newTargetFilterPredicate, boolean keepTargets) {
+        if (keepTargets) {
+            return true; // "Keep all targets" for this copy batch: nothing to ask, nothing changes
+        }
+        return chooseNewTargets(game, targetControllerId, forceChange, onlyOneTarget, newTargetFilterPredicate);
     }
 
     /**
@@ -445,8 +526,21 @@ public abstract class StackObjectImpl implements StackObject {
         } else {
             objectAbilities.add(getStackAbility());
         }
+        // 707.10d
+        // Some effects copy a spell or ability for each player or object it “could target.” The copies are put onto
+        // the stack with those targets in the order of their controller’s choice. If the spell or ability has more
+        // than one target, each of its targets must be the same player or object. If that player or object isn’t a
+        // legal target for each instance of the word “target,” a copy isn’t created for that player or object.
+        //
+        // 707.10e
+        // Some effects copy a spell or ability and specify a new target for the copy. If the spell or ability has more
+        // than one target, each of the copy’s targets must be that player or object. If that player or object isn’t a
+        // legal target for each instance of the word “target,” the copy isn’t created. In the case where a replacement
+        // effect causes the copy to target more than one object, the copy’s controller chooses one of them to be the
+        // new target. The chosen target must be a legal target for that spell or ability.
+        boolean hasTargets = false;
         for (Ability ability : objectAbilities) {
-            if (ability.getModes()
+            List<Target> targets = ability.getModes()
                     .getSelectedModes()
                     .stream()
                     .map(ability.getModes()::get)
@@ -454,11 +548,15 @@ public abstract class StackObjectImpl implements StackObject {
                     .map(Mode::getTargets)
                     .flatMap(Collection::stream)
                     .filter(t -> !t.isNotTarget())
-                    .anyMatch(t -> t.canTarget(ability.getControllerId(), targetId, ability, game))) {
-                return true;
+                    .collect(Collectors.toList());
+            for (Target target : targets) {
+                if (!target.canTarget(ability.getControllerId(), targetId, ability, game)) {
+                    return false;
+                }
+                hasTargets = true;
             }
         }
-        return false;
+        return hasTargets;
     }
 
     private String getNameOftarget(UUID targetId, Game game) {

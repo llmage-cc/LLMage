@@ -30,7 +30,7 @@ JAVA_OPENS=(
 # ── Classpath ──────────────────────────────────────────────────────────
 # Build classpath from Maven dependencies
 CP_FILE=$(mktemp)
-mvn -q -pl Mage.WebProxy dependency:build-classpath -Dmdep.outputFile="$CP_FILE" -DskipTests 2>/dev/null
+mvn -q -pl Mage.WebProxy -Pwebui dependency:build-classpath -Dmdep.outputFile="$CP_FILE" -DskipTests 2>/dev/null
 CP="Mage.WebProxy/target/classes:$(cat "$CP_FILE"):Mage.Server/release/plugins/*:Mage.Server/release/lib/*"
 rm -f "$CP_FILE"
 

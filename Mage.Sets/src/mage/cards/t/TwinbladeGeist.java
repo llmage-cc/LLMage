@@ -21,6 +21,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public final class TwinbladeGeist extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = 8939459600239382479L; // save-compat pin: 1.4.63V1 corpus
 
     public TwinbladeGeist(UUID ownerId, CardSetInfo setInfo) {
         super(ownerId, setInfo,
@@ -35,15 +36,16 @@ public final class TwinbladeGeist extends TransformingDoubleFacedCard {
         // Double strike
         this.getLeftHalfCard().addAbility(DoubleStrikeAbility.getInstance());
 
-        // Disturb {2}{W}
-        this.getLeftHalfCard().addAbility(new DisturbAbility(this, "{2}{W}"));
-
         // Twinblade Invocation
         // Enchant creature
         TargetPermanent auraTarget = new TargetCreaturePermanent();
         this.getRightHalfCard().getSpellAbility().addTarget(auraTarget);
         this.getRightHalfCard().getSpellAbility().addEffect(new AttachEffect(Outcome.BoostCreature));
         this.getRightHalfCard().addAbility(new EnchantAbility(auraTarget));
+
+        // Disturb {2}{W}
+        // needs to be added after right half has spell ability target set
+        this.getLeftHalfCard().addAbility(new DisturbAbility(this, "{2}{W}"));
 
         // Enchanted creature has double strike.
         this.getRightHalfCard().addAbility(new SimpleStaticAbility(new GainAbilityAttachedEffect(

@@ -27,6 +27,7 @@ import mage.constants.SetTargetPointer;
  * @author muz
  */
 public final class JenniferWalters extends ModalDoubleFacedCard {
+    private static final long serialVersionUID = 8847882962331991798L; // save-compat pin: 1.4.63V1 corpus
 
     public JenniferWalters(UUID ownerId, CardSetInfo setInfo) {
         super(
@@ -66,7 +67,7 @@ public final class JenniferWalters extends ModalDoubleFacedCard {
         Ability ability = new DealtDamageAnyTriggeredAbility(
             new DamageTargetEffect(SavedDamageValue.MUCH)
                 .setText("have {this} deal that much damage to any target"),
-            StaticFilters.FILTER_CONTROLLED_A_CREATURE, SetTargetPointer.PERMANENT, true
+            StaticFilters.FILTER_CONTROLLED_A_CREATURE, SetTargetPointer.NONE, true
         ).setDoOnlyOnceEachTurn(true);
         ability.addTarget(new TargetAnyTarget());
         this.getRightHalfCard().addAbility(ability);

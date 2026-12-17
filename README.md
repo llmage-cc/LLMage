@@ -15,13 +15,15 @@ is included and works with the same server.
 ## Why LLMage
 
 - **LLM decisions, not scripts.** Card choices, targets, mulligans, sideboarding, and yes/no
-  prompts go to the model. Deterministic code still handles rules enforcement and low-level
-  mechanics such as mana payment.
+  prompts go to the model. No-choice priority windows and a lone legal land play use deterministic
+  handling; deterministic code also enforces the rules and handles low-level mechanics such as
+  mana payment.
 - **Any OpenAI-compatible endpoint.** Run a local Ollama model, use Ollama Cloud, or point at a
   hosted API. Three wire dialects are supported per seat: chat-completions (the default), OpenAI
   Responses, and Anthropic Messages. The two LLM seats can use different models and endpoints.
 - **Per-seat control.** Model, reasoning effort or thinking budget, personality, context
-  window, and chat behaviour are configurable per seat.
+  window, and chat behaviour are configurable per seat. Personality injection is off unless
+  explicitly enabled for a seat.
 - **Browser and desktop.** The React web client covers the lobby, deck editor, full gameplay,
   spectators, tournaments, replays, and the LLM conversation panel. The desktop client remains
   available for the complete upstream XMage feature set.
@@ -39,7 +41,7 @@ A local Ollama install is enough to start; a cloud provider works without Ollama
 
 ```bash
 export MAVEN_OPTS=-Xmx9g          # the full reactor needs a raised heap
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
 (cd Mage.Server && mvn package assembly:single -DskipTests)
 scripts/deploy-release.sh
 ```
@@ -61,18 +63,25 @@ scripts/start-server.sh
 **4. Connect and start a game.**
 
 ```bash
-scripts/start-client.sh          # desktop client; connect to 127.0.0.1:17171
+mvn -pl Mage.Client package assembly:single -DskipTests
+cd Mage.Client/target && unzip mage-client.zip -d mage-client
+./mage-client/startClient.sh     # desktop client; connect to 127.0.0.1:17171
 ```
+
+See [Build the desktop client](docs/getting-started/installation.md#build-the-desktop-client)
+for the client archive flow.
 
 In the Game room, type `\botgame` for LLM vs computer AI, or `\botgame --llm2` for LLM vs LLM.
 
 ### Browser client
 
-The web client is a separate build:
+The legacy web client (`Mage.WebProxy`) is opt-in: it is not in the default Maven
+reactor and `deploy-release.sh` does not stage its jar unless `XMAGE_WEBUI=1`.
 
 ```bash
-mvn -pl Mage.WebProxy install -DskipTests -Pllmage
+mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage
 (cd Mage.WebProxy/web/frontend/react && npm ci && npm run build)
+XMAGE_WEBUI=1 scripts/deploy-release.sh
 scripts/start-proxy.sh           # open http://127.0.0.1:8090
 ```
 
@@ -120,7 +129,7 @@ workflow. Run the relevant tests before opening a pull request; the LLM tests li
 
 ## Technical summary of changes
 
-LLMage is a source fork of XMage 1.4.62. The delta falls into six areas; the file-level map is
+LLMage is a source fork of XMage 1.4.63. The delta falls into six areas; the file-level map is
 in [What changed from upstream XMage](docs/developer-guide/fork-changes.md).
 
 ### LLM player (new module)
@@ -130,9 +139,12 @@ overrides the decision methods that matter: priority, mulligan, sideboard, card 
 targets, choices, piles, modes, trigger order, replacement effects, amounts, X values,
 attackers and blockers, and which side of a modal card to cast. `LLMClient` talks to
 OpenAI-compatible endpoints in three wire dialects (chat-completions, OpenAI Responses, and
-Anthropic Messages), `LLMGameSerializer` renders the game state and decklists into
-prompts, `LLMConfig` holds the model, endpoint, thinking, memory, summarization, concession,
-and personality settings, and `LLMResponse` carries the thinking and answer text.
+Anthropic Messages), performs bounded empty-answer recovery, and reports token-usage diagnostics;
+`LLMAnswerParser` strictly parses answers, removes sideboard explanation
+trailers, and supplies action-list-guided recovery, `LLMGameSerializer` renders the
+game state and decklists into prompts, `LLMConfig` holds the model, endpoint, thinking, memory,
+summarization, concession, and personality settings, and `LLMResponse` carries the thinking and
+answer text.
 
 ### Core engine
 
@@ -172,7 +184,8 @@ LLM tab, settings, spectating, and a replay viewer with a scrubber and LLM sidec
 translates browser messages into server session calls, serves the static bundle, exposes
 `GET /config`, and gates LLM and replay features by probing the connected server's capabilities.
 Build flavours (`-Pllmage`, `-Pstock`, and the default minimal profile) produce both the LLM
-build and an LLM-free artifact for stock servers from one tree.
+build and an LLM-free artifact for stock servers from one tree. The proxy module is opt-in:
+build it with `-Pwebui`; the default reactor and deploy do not include it.
 
 ### Scripts, tests, and fixes
 

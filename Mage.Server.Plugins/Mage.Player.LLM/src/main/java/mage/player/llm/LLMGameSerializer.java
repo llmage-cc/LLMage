@@ -41,10 +41,14 @@ import java.util.stream.Collectors;
 public class LLMGameSerializer {
 
     /**
-     * Build a complete prompt for the LLM, with optional board cursor optimization.
-     * When boardCursor is non-zero and matches the current board hash, the full board
-     * state section is replaced with a compact "(Board unchanged)" marker to save tokens.
-     * landIdMap is populated with short ID -> permanent UUID mappings for mana planning.
+     * Build a complete prompt for the LLM.
+     * <p>
+     * {@code boardCursor}/{@code landIdMap} are retained for callers and replay
+     * compatibility: the cursor used to suppress the board render when the hash was
+     * unchanged, but that elision printed a pointer to state the model never had in
+     * context — the full board is now rendered on every
+     * prompt. landIdMap is populated with short ID -> permanent UUID mappings for
+     * mana planning.
      */
     public static String buildPrompt(Game game, UUID playerId, LLMConfig config, List<String> selfLog, int lastShownLogSize, List<String> actionDescriptions, long boardCursor, Map<String, UUID> landIdMap) {
         Player player = game.getPlayer(playerId);
@@ -96,45 +100,29 @@ public class LLMGameSerializer {
         sb.append(LLMGameSerializer.formatTurnPhaseStep(game)).append("\n");
         sb.append("Active player: ").append(game.getPlayer(game.getActivePlayerId()).getName()).append("\n");
 
-        long currentBoardHash = computeBoardHash(game, playerId);
-        if (boardCursor != 0 && boardCursor == currentBoardHash) {
-            // Board unchanged — skip full render to save tokens.
-            // BUT always render the stack — it's the most critical info for
-            // counterspell decisions and changes frequently between priority
-            // windows. Omitting it causes the LLM to use stale stack state
-            // from conversation history, leading to failed counterspells.
-            // The stack render goes through the full-text-once funnel too
-            // (seen-set lookup + ThreadLocal handoff), so a FIRST sighting of
-            // an opponent's spell on an unchanged board still carries its
-            // full text, and repeats render shorthand.
-            sb.append("(Board unchanged since your last priority — see previous message for full state.)\n");
-            sb.append("\n--- Stack ---\n");
-            if (game.getStack().isEmpty()) {
-                sb.append("  (empty)\n");
-            } else {
-                // Numbered identically to the full board render (minor
-                // consistency: this branch was unnumbered).
-                withSeenNames(game.getId(), playerId, () -> {
-                    int pos = 1;
-                    for (StackObject so : game.getStack()) {
-                        appendStackObjectHeader(sb, pos++, so, game);
-                        appendStackObjectRule(sb, so, game);
-                    }
-                    return null;
-                });
-            }
-        } else {
-            sb.append("\n");
-            // Full board render through the encounter funnel: the (game, seat)
-            // seen-set is looked up once, exposed to the deep formatters via
-            // ThreadLocal, and cleared in a finally block (the proven
-            // ACTIVE_DECKLIST handoff pattern, now carrying the live set so
-            // first-emission marks persist into the registry).
-            withSeenNames(game.getId(), playerId, () -> {
-                appendBoardState(sb, game, player, playerId, config);
-                return null;
-            });
-        }
+        // Confirmed: the board-elision cursor used to print
+        // "(Board unchanged since your last priority — see previous message for full
+        // state.)" on 37% of priority prompts. That pointer is UNANSWERABLE: the
+        // conversation-history user turn is the compact `hand:[…] board:N` summary
+        // (LLMClient.chatConversation stores compactSummary, never the prompt), and
+        // an empty answer stores nothing at all, so the referenced full render is
+        // never in the model's context. Measured in-channel: "But I don't have a
+        // previous full state in this conversation." and chains of up to 25 elided
+        // prompts. A prompt must never point at state the model cannot see, so the
+        // full board (which already carries the stack, floating mana and the
+        // per-seat seen-name shorthand) is rendered on EVERY prompt. The cursor
+        // parameters stay in the signature for callers/replay compatibility; they no
+        // longer suppress a render.
+        sb.append("\n");
+        // Full board render through the encounter funnel: the (game, seat)
+        // seen-set is looked up once, exposed to the deep formatters via
+        // ThreadLocal, and cleared in a finally block (the proven
+        // ACTIVE_DECKLIST handoff pattern, now carrying the live set so
+        // first-emission marks persist into the registry).
+        withSeenNames(game.getId(), playerId, () -> {
+            appendBoardState(sb, game, player, playerId, config);
+            return null;
+        });
 
         // ================================================================
         // SECTION 4: Available actions
@@ -186,6 +174,7 @@ public class LLMGameSerializer {
         if (!manaSources.isEmpty()) {
             sb.append("\n\n--- Untapped Mana Sources (for mana planning) ---\n");
             int shown = 0;
+            int planIds = 0;
             for (int i = 0; i < manaSources.size(); i++) {
                 Permanent source = manaSources.get(i);
                 // Show what mana it can produce by scanning its abilities
@@ -224,9 +213,24 @@ public class LLMGameSerializer {
                     break;
                 }
 
-                String shortId = "L" + (shown + 1);
-                landIdMap.put(shortId, source.getId());
-                sb.append("  ").append(shortId).append(": ").append(source.getName());
+                // A mana-plan id is a promise that the payment path can tap
+                // this permanent. Numbering a land with no mana ability (Eye
+                // of Ugin: its only activated ability is "{7}, {T}: Search…")
+                // let the model build "mana:L1" around it, and the cast was
+                // rejected after the action was chosen — "Engine rejected the
+                // mana plan (permanent Eye of Ugin cannot pay [{C}])" on turns
+                // 3 and 7 of the reproduced game. Only a source that can
+                // actually produce mana gets an id; any other
+                // permanent stays listed (its other abilities are decision
+                // information) without one, so a plan can never name it.
+                boolean plannable = isManaSource(source, game);
+                String shortId = null;
+                if (plannable) {
+                    shortId = "L" + (++planIds);
+                    landIdMap.put(shortId, source.getId());
+                }
+                sb.append("  ").append(shortId != null ? shortId + ": " : "- ")
+                        .append(source.getName());
                 if (!source.isLand(game)) {
                     // Marked so the LLM knows this id is not a land (no land drop used).
                     sb.append(" [").append(source.getCardType().stream()
@@ -234,11 +238,22 @@ public class LLMGameSerializer {
                                     .collect(Collectors.joining("/")))
                             .append(", mana source]");
                 }
-                if (!manaOptions.isEmpty()) {
-                    sb.append(" -> ").append(String.join("/", manaOptions));
-                }
-                if (!nonManaOptions.isEmpty()) {
-                    sb.append(" (non-mana: ").append(String.join("; ", nonManaOptions)).append(")");
+                String nonMana = nonManaOptions.isEmpty()
+                        ? ""
+                        : "non-mana: " + String.join("; ", nonManaOptions);
+                if (plannable) {
+                    if (!manaOptions.isEmpty()) {
+                        sb.append(" -> ").append(String.join("/", manaOptions));
+                    }
+                    if (!nonMana.isEmpty()) {
+                        sb.append(" (").append(nonMana).append(")");
+                    }
+                } else {
+                    sb.append(" (no usable mana ability — cannot be named in a mana plan");
+                    if (!nonMana.isEmpty()) {
+                        sb.append("; ").append(nonMana);
+                    }
+                    sb.append(")");
                 }
                 sb.append("\n");
                 shown++;
@@ -282,7 +297,8 @@ public class LLMGameSerializer {
 
     /**
      * Append the full board state section to the prompt builder.
-     * Extracted from buildPrompt to allow conditional skipping via board cursor.
+     * Extracted from buildPrompt; rendered on every prompt (no board-cursor elision
+     * — see buildPrompt).
      */
     private static void appendBoardState(StringBuilder sb, Game game, Player player, UUID playerId, LLMConfig config) {
         // Players summary
@@ -847,20 +863,58 @@ public class LLMGameSerializer {
         sb.append("\n");
 
         // Graveyard
-        sb.append("    Graveyard: ");
-        List<UUID> gy = p.getGraveyard().stream().collect(Collectors.toList());
+        sb.append("    Graveyard: ").append(formatGraveyardContents(p, game)).append("\n");
+        return sb.toString();
+    }
+
+    /** Cap on non-creature graveyard names rendered (the creature list is never capped). */
+    static final int GRAVEYARD_NONCREATURE_NAME_CAP = 5;
+
+    /**
+     * Render a graveyard so that NO legal graveyard-interaction target is hidden.
+     * The old render was a fixed five-name window with a bare ", ..." tail, so
+     * a creature card past the fifth slot — the only kind of card Persist
+     * returns, Unearth/recursion effects and "return target creature card from
+     * your graveyard" can name — became invisible.
+     *
+     * <p>Every creature card is therefore listed by name. The non-creature
+     * remainder — the part that only matters for counting — stays capped so the
+     * line cannot grow without bound, and a dropped tail is COUNTED explicitly
+     * ("(+N more non-creature cards not listed)"), never a bare ellipsis.
+     * Shared by the priority board state (formatPlayer, own AND opponent) and
+     * LLMPlayer's large-choice prompt so both render the same information.
+     */
+    static String formatGraveyardContents(Player p, Game game) {
+        List<UUID> gy = new ArrayList<>(p.getGraveyard());
         if (gy.isEmpty()) {
-            sb.append("(empty)");
-        } else {
-            sb.append(gy.size()).append(" cards (")
-              .append(gy.stream().limit(5).map(id -> {
-                  Card c = game.getCard(id);
-                  return c != null ? c.getName() : "?";
-              }).collect(Collectors.joining(", ")));
-            if (gy.size() > 5) sb.append(", ...");
-            sb.append(")");
+            return "(empty)";
         }
-        sb.append("\n");
+        List<String> creatures = new ArrayList<>();
+        List<String> nonCreatures = new ArrayList<>();
+        for (UUID id : gy) {
+            Card c = game.getCard(id);
+            String name = c != null ? c.getName() : "?";
+            if (c != null && c.isCreature(game)) {
+                creatures.add(name);
+            } else {
+                nonCreatures.add(name);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(gy.size()).append(" cards");
+        if (!creatures.isEmpty()) {
+            sb.append(" — creatures: ").append(String.join(", ", creatures));
+        }
+        if (!nonCreatures.isEmpty()) {
+            sb.append(creatures.isEmpty() ? " — " : " | ");
+            int shown = Math.min(GRAVEYARD_NONCREATURE_NAME_CAP, nonCreatures.size());
+            sb.append("non-creatures: ").append(String.join(", ", nonCreatures.subList(0, shown)));
+            int dropped = nonCreatures.size() - shown;
+            if (dropped > 0) {
+                sb.append(" (+").append(dropped).append(" more non-creature card")
+                  .append(dropped == 1 ? "" : "s").append(" not listed)");
+            }
+        }
         return sb.toString();
     }
 
@@ -1620,10 +1674,14 @@ public class LLMGameSerializer {
      * Build a sideboarding prompt for the LLM.
      * The LLM receives a summary of the just-completed game, the full
      * maindeck and sideboard, and is asked to propose swaps.
+     *
+     * @param matchReviewGameId game the carried matchReview was written for, or
+     *                          null when its provenance is unknown. A review from
+     *                          an earlier game is rendered as explicitly STALE.
      */
     public static String buildSideboardPrompt(Game game, UUID playerId, Deck deck,
                                                 mage.game.match.Match match, String playerName,
-                                                String matchReview) {
+                                                String matchReview, UUID matchReviewGameId) {
         StringBuilder sb = new StringBuilder();
         sb.append("=== SIDEBOARDING ===\n\n");
 
@@ -1635,7 +1693,11 @@ public class LLMGameSerializer {
         Player self = game.getPlayer(playerId);
         if (self != null) {
             sb.append("Your final life: ").append(self.getLife()).append("\n");
+            sb.append("Your result: ")
+                    .append(self.hasWon() ? "WON" : self.hasLost() ? "LOST" : "DRAW")
+                    .append("\n");
         }
+        sb.append("End reason: ").append(gameEndReason(game)).append("\n");
         sb.append("\n");
 
         // Match score
@@ -1649,44 +1711,18 @@ public class LLMGameSerializer {
         sb.append("Wins needed: ").append(match.getWinsNeeded()).append("\n");
         sb.append("Games played so far: ").append(match.getNumGames()).append("\n\n");
 
-        // Game review — your own assessment of the previous game, written for sideboarding
+        // Game review — your own assessment of the previous game, written for sideboarding.
+        // A carried review may belong to an EARLIER game (review generation can fail
+        // for the game just finished); it must be labelled, never presented as current.
         if (matchReview != null && !matchReview.isEmpty()) {
-            sb.append("=== YOUR POST-GAME REVIEW ===\n");
-            sb.append("You wrote this review after the last game to guide your sideboarding:\n\n");
-            sb.append(matchReview).append("\n\n");
+            sb.append(formatMatchReviewSection(matchReview, matchReviewGameId, game.getId()));
         }
 
-        // Opponent's deck — what we saw them play
+        // Opponent's deck — what we saw them play. Battlefield permanents count:
+        // a graveyard/exile-only scan reported "No opponent cards seen" for an
+        // opponent whose board was full.
         sb.append("=== OPPONENT'S CARDS SEEN ===\n");
-        boolean foundOppCards = false;
-        for (Player p : game.getPlayers().values()) {
-            if (p.getId().equals(playerId)) continue;
-            // Show opponent's graveyard (cards they actually played or milled)
-            Set<Card> oppSeen = new LinkedHashSet<>();
-            for (UUID cardId : p.getGraveyard()) {
-                Card c = game.getCard(cardId);
-                if (c != null) oppSeen.add(c);
-            }
-            // Also show what's exiled
-            for (Card c : game.getExile().getAllCards(game)) {
-                if (c != null && c.getOwnerId() != null && c.getOwnerId().equals(p.getId())) {
-                    oppSeen.add(c);
-                }
-            }
-            if (!oppSeen.isEmpty()) {
-                foundOppCards = true;
-                sb.append("  Cards from ").append(p.getName()).append("'s deck seen this game:\n");
-                for (Card c : oppSeen) {
-                    sb.append("    ").append(c.getName());
-                    if (!c.getManaCost().getText().isEmpty())
-                        sb.append(" [").append(c.getManaCost().getText()).append("]");
-                    sb.append("\n");
-                }
-            }
-        }
-        if (!foundOppCards) {
-            sb.append("  (No opponent cards seen — game was very short)\n");
-        }
+        sb.append(formatOpponentCardsSeen(game, playerId));
         sb.append("\n");
 
         // Maindeck — full text so the LLM knows exactly what each card does when deciding swaps
@@ -1787,6 +1823,105 @@ public class LLMGameSerializer {
     }
 
     /**
+     * Cards from one opponent's deck that this seat has legitimately seen, with
+     * their mana cost: battlefield permanents, graveyard, and cards they own in
+     * exile. The hand and library stay hidden. Names are de-duplicated (multiple
+     * copies produce one line) and ordered battlefield → graveyard → exile.
+     */
+    public static Map<String, String> opponentCardsSeen(Game game, UUID opponentId) {
+        Map<String, String> seen = new LinkedHashMap<>();
+        for (Permanent permanent : game.getBattlefield().getAllPermanents()) {
+            if (permanent.isControlledBy(opponentId)) {
+                seen.putIfAbsent(permanent.getName(), permanent.getManaCost().getText());
+            }
+        }
+        Player opponent = game.getPlayer(opponentId);
+        if (opponent != null) {
+            for (UUID cardId : opponent.getGraveyard()) {
+                Card card = game.getCard(cardId);
+                if (card != null) {
+                    seen.putIfAbsent(card.getName(), card.getManaCost().getText());
+                }
+            }
+        }
+        for (Card card : game.getExile().getAllCards(game)) {
+            if (card != null && opponentId.equals(card.getOwnerId())) {
+                seen.putIfAbsent(card.getName(), card.getManaCost().getText());
+            }
+        }
+        return seen;
+    }
+
+    /** Names only, for the compact post-game "saw N cards" summary. */
+    public static List<String> opponentCardNamesSeen(Game game, UUID opponentId) {
+        return new ArrayList<>(opponentCardsSeen(game, opponentId).keySet());
+    }
+
+    /**
+     * Render the opponent-cards section body. The header is added by the caller
+     * so both the sideboard prompt and the match-review prompt share the exact
+     * same visibility rule.
+     */
+    public static String formatOpponentCardsSeen(Game game, UUID playerId) {
+        StringBuilder sb = new StringBuilder();
+        boolean found = false;
+        for (Player opponent : game.getPlayers().values()) {
+            if (opponent.getId().equals(playerId)) continue;
+            Map<String, String> cards = opponentCardsSeen(game, opponent.getId());
+            if (cards.isEmpty()) continue;
+            found = true;
+            sb.append("  Cards from ").append(opponent.getName()).append("'s deck seen this game:\n");
+            for (Map.Entry<String, String> card : cards.entrySet()) {
+                sb.append("    ").append(card.getKey());
+                if (!card.getValue().isEmpty()) {
+                    sb.append(" [").append(card.getValue()).append("]");
+                }
+                sb.append("\n");
+            }
+        }
+        if (!found) {
+            sb.append("  (No opponent cards seen — game was very short)\n");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * A match review can be carried into the next sideboard after its own game's
+     * review call failed. It must never be introduced as the review of the game
+     * just played: label it with its source game and tell the model it is stale.
+     */
+    public static String formatMatchReviewSection(String matchReview, UUID matchReviewGameId,
+                                                  UUID currentGameId) {
+        if (matchReview == null || matchReview.trim().isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        if (matchReviewGameId != null && matchReviewGameId.equals(currentGameId)) {
+            sb.append("=== YOUR POST-GAME REVIEW (written after the game you just played) ===\n");
+            sb.append("You wrote this review after the game that just finished. "
+                    + "Use it as context for the decisions that follow:\n\n");
+        } else {
+            sb.append("=== YOUR POST-GAME REVIEW — STALE, FROM AN EARLIER GAME ===\n");
+            sb.append("This review was NOT written after the game you just played");
+            if (matchReviewGameId != null) {
+                sb.append(" (it is from game ").append(matchReviewGameId).append(")");
+            } else {
+                sb.append(" (its source game is unknown)");
+            }
+            sb.append(". The game just played is ").append(currentGameId)
+                    .append(". Treat the review as background only — do NOT present it as "
+                            + "analysis of the game just finished.\n\n");
+        }
+        sb.append(matchReview).append("\n\n");
+        return sb.toString();
+    }
+
+    /** Recorded end reason for prompts; null/blank means a played-out game. */
+    public static String gameEndReason(Game game) {
+        String recorded = game.getState().getEndReason();
+        return recorded == null || recorded.trim().isEmpty()
+                ? mage.game.GameEndReason.UNKNOWN : recorded;
+    }
+
+    /**
      * Compute a human-readable description of who won the game.
      * Unlike GameImpl.getWinner() which returns "Game is a draw" when winnerId
      * is null, this checks actual player win/loss state to determine the
@@ -1797,6 +1932,16 @@ public class LLMGameSerializer {
         for (Player p : game.getPlayers().values()) {
             if (p.hasWon()) return p.getName() + " WON";
         }
+        // A loss can be recorded before the winner flag is set (lostForced runs
+        // inside the end-game cascade). The last player still in the game is the
+        // winner — never label the loser as "Winner:".
+        List<Player> remaining = new ArrayList<>();
+        for (Player p : game.getPlayers().values()) {
+            if (!p.hasLost() && !p.hasLeft() && !p.hasQuit() && !p.hasDrew()) {
+                remaining.add(p);
+            }
+        }
+        if (remaining.size() == 1) return remaining.get(0).getName() + " WON";
         for (Player p : game.getPlayers().values()) {
             if (p.hasLost()) return p.getName() + " LOST";
         }

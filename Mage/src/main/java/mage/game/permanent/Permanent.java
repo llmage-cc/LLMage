@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.UUID;
 
 public interface Permanent extends Card, Controllable {
+    long serialVersionUID = -7640828210451717773L; // save-compat pin: pre-1.4.63 corpus
 
     void setOriginalControllerId(UUID controllerId);
 
@@ -99,6 +100,11 @@ public interface Permanent extends Card, Controllable {
     void setPrototyped(boolean value);
 
     boolean isPrepared();
+
+    /**
+     * Prepare spell's copy in exile, created by the current prepared designation (722.3c)
+     */
+    UUID getPreparedSpellCopyId();
 
     void setPrepared(boolean prepared, Game game);
 
@@ -289,6 +295,10 @@ public interface Permanent extends Card, Controllable {
 
     boolean legendRuleApplies();
 
+    void setZeroLoyaltyRuleApplies(boolean zeroLoyaltyRuleApplies);
+
+    boolean zeroLoyaltyRuleApplies();
+
     void resetControl();
 
     boolean changeControllerId(UUID controllerId, Game game, Ability source);
@@ -314,6 +324,22 @@ public interface Permanent extends Card, Controllable {
     void setAttacking(MageObjectReference defender);
 
     MageObjectReference getAttacking();
+
+    /**
+     * Mark a permanent that is entering the battlefield as entering attacking (rule 508.4)
+     * Can be used from ETB replacement effects.
+     * If no legal defenders then permanent enters without attack (rules 506.3, 508.4a).
+     *
+     * @param possibleDefenders filter possible defenders (player, planeswalker, battle), null not attacking
+     */
+    void setEntersAttacking(Set<UUID> possibleDefenders);
+
+    boolean isEntersAttacking();
+
+    /**
+     * @return filtered defenders on etb attacking, null for not attacking
+     */
+    Set<UUID> getEntersAttackingDefenders();
 
     void setBlocking(int blocking);
 

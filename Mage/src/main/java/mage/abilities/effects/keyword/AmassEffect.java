@@ -32,6 +32,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public class AmassEffect extends OneShotEffect {
+    private static final long serialVersionUID = -1282577972257195952L; // save-compat pin: 1.4.63V1 corpus (measured on the prod corpus; outside the manifest's subtype roots)
 
     private static final FilterPermanent filter = new FilterControlledPermanent("Army you control");
 
@@ -99,17 +100,24 @@ public class AmassEffect extends OneShotEffect {
 
     public static Permanent doAmass(int xValue, SubType subType, Game game, Ability source) {
         Player player = game.getPlayer(source.getControllerId());
+        return doAmass(player, xValue, subType, game, source);
+    }
+
+    /**
+     * Amass by the given player instead of the source's controller (example: its controller amasses)
+     */
+    public static Permanent doAmass(Player player, int xValue, SubType subType, Game game, Ability source) {
         if (player == null) {
             return null;
         }
-        if (!game.getBattlefield().contains(filter, source, game, 1)) {
-            makeToken(subType).putOntoBattlefield(1, game, source);
+        if (!game.getBattlefield().contains(filter, player.getId(), source, game, 1)) {
+            makeToken(subType).putOntoBattlefield(1, game, source, player.getId());
         }
 
         Target target = new TargetPermanent(filter);
         target.withNotTarget(true);
         Permanent armyPermanent;
-        Set<UUID> possibleTargets = target.possibleTargets(source.getControllerId(), source, game);
+        Set<UUID> possibleTargets = target.possibleTargets(player.getId(), source, game);
         if (possibleTargets.isEmpty()) {
             return null;
         }
@@ -132,7 +140,7 @@ public class AmassEffect extends OneShotEffect {
         if (xValue > 0) {
             armyPermanent.addCounters(
                     CounterType.P1P1.createInstance(xValue),
-                    source.getControllerId(), source, game
+                    player.getId(), source, game
             );
         }
         return armyPermanent;

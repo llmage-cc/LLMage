@@ -65,7 +65,7 @@ its default, and an untouched field inherits the server's value.
 |---|---|---|
 | Core | Model, Provider, API Key, Reasoning Effort, Thinking Enabled, Override Temperature, Temperature, Max Output Tokens, Timeout | Leave **Model** at `(server default)` and **Provider** empty. Set **Reasoning Effort** only if you want a faster or deeper game |
 | Behavior | Streaming, Verbose Logging, Deck Assessment, Allow Concede, Ask for REASON line, Transcript Dir | Leave as is |
-| Personality | Personality Enabled, Personality, Bot Name | Leave **Personality** and **Bot Name** empty for a random pairing |
+| Personality | Personality Enabled, Personality, Bot Name | Personality injection is off by default; leave the switch off and the other fields empty for a generated name without personality prose |
 | Conversation | Max Exchanges, Max History Chars, Think Chars/Msg | Leave at zero, which means unlimited |
 | Summarization | Trigger Chars, Context Ratio, Context Window, Target Chars, Target Ratio, Keep Exchanges | Leave as is; the context window is detected from the endpoint where possible |
 
@@ -76,9 +76,7 @@ Two optional changes are worth knowing about:
 - **API Key** — a key typed here stays in your browser. Leave it empty when the server already has
   a key for that endpoint.
 
-To give the opponent a fixed character instead of a random one, open **Personality** and choose a
-name in **Personality**; that name's description and playstyle are injected into the seat's system
-prompt. **Bot Name** pins the display name independently.
+To give the opponent a fixed character, open **Personality**, enable **Personality Enabled**, and choose a name in **Personality**; that name's description and playstyle are injected into the seat's system prompt. Leaving the switch off suppresses the prose. **Bot Name** pins the display name independently.
 
 If you also want to watch the game rather than play it, set your own seat's type to `LLM Player`
 as well. Both seats then play and you observe.
@@ -114,7 +112,7 @@ That creates a table with one LLM seat against the built-in AI opponent and gene
 | Command | Result |
 |---|---|
 | `\botgame` | LLM against the built-in AI, generated decks |
-| `\botgame Legacy` | Same, with Legacy deck construction rules |
+| `\botgame Constructed - Legacy` | Same, with Legacy deck construction rules |
 | `\botgame --llm2` | LLM against a second, independently configured LLM |
 | `\botgame --llm2 --bo3` | Best of three between the two LLM seats |
 | `\botgame /path/deck.dck` | LLM against the AI, with your deck for the LLM seat |
@@ -151,7 +149,7 @@ level, and the size of the game state. Lower reasoning effort shortens the wait.
 
 ### Web client
 
-The right rail has a **Game Log**, a **Chat**, and — when the game has an LLM seat — an **LLM** tab.
+The right rail has a **Game Log**, a **Chat**, and — when the game has an LLM seat that has produced at least one exchange — an **LLM** tab.
 The LLM tab holds one entry per seat, with collapsible sections for the pre-game **Deck Assessment**,
 each decision's **Reasoning**, the **Match Review** written for sideboarding, and the
 **Post-Game Reflection**. Streaming tokens appear as they arrive.
@@ -188,10 +186,10 @@ it with the provided script. A best-of-three match writes a separate set of file
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| No `LLM Player` in the seat type list | Server built or deployed without the LLM plugin, or the proxy is the stock flavor | Redeploy, rebuild the proxy with `-Pllmage`, restart both |
+| No `LLM Player` in the seat type list | Server built or deployed without the LLM plugin, or the proxy is the stock flavor | Redeploy, rebuild the proxy with `-Pwebui -Pllmage`, restart both |
 | The table fails as the LLM joins, with a provider error | Wrong endpoint, model, key, or an unsupported thinking setting — the startup probe rejects it before play | Check `LLM1_ENDPOINT`, `LLM1_MODEL`, and `LLM1_KEY`; use a reasoning level the model accepts |
 | `401` or `404` from the provider | Missing key, or the endpoint is not a chat-completions URL | Export the key; use the full `/v1/chat/completions` URL |
-| "Empty answer" and the game stops | The model spent its whole output budget on reasoning | Lower the reasoning effort or the thinking token cap |
+| "Empty answer" after an LLM decision | The model returned no answer channel content | Check the corrective-retry and token-usage diagnostics; lower the reasoning effort or thinking cap. Ordinary priority eventually passes loudly; callbacks without a legal pass can forfeit |
 | The deck imports empty, or a bot game refuses to start | A `.dck` file with bare card names; lines without a set and collector number are skipped | Export the deck from a client, or use a `.txt` list |
 | Turns take minutes | High reasoning effort on a large model | Lower the effort, or choose a faster model for that seat |
 | The proxy exits with `Frontend directory not found` | The browser bundle was never built | Build the bundle, then start the proxy again |

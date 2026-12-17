@@ -1,6 +1,7 @@
 package mage.player.llm;
 
 import mage.MageObject;
+import mage.ConditionalMana;
 import mage.abilities.Ability;
 import mage.abilities.ActivatedAbility;
 import mage.abilities.Mode;
@@ -9,13 +10,29 @@ import mage.abilities.SpellAbility;
 import mage.abilities.TriggeredAbility;
 import mage.abilities.PlayLandAbility;
 import mage.abilities.keyword.EquipAbility;
+import mage.abilities.effects.Effect;
+import mage.abilities.effects.common.DamageControllerEffect;
+import mage.abilities.effects.common.LoseLifeSourceControllerEffect;
 import mage.abilities.mana.ActivatedManaAbilityImpl;
 import mage.Mana;
+import mage.abilities.costs.AlternativeCost;
+import mage.abilities.costs.AlternativeSourceCosts;
+import mage.abilities.costs.Cost;
+import mage.abilities.costs.Costs;
+import mage.abilities.costs.SacrificeCost;
+import mage.abilities.costs.common.PayLifeCost;
+import mage.abilities.costs.common.SacrificeSourceCost;
+import mage.abilities.costs.common.TapSourceCost;
 import mage.abilities.costs.mana.ManaCost;
+import mage.abilities.costs.mana.ManaCosts;
+import mage.abilities.mana.ManaOptions;
 import mage.cards.Card;
 import mage.cards.Cards;
+import mage.cards.CardWithSpellOption;
+import mage.cards.TransformingDoubleFacedCard;
 import mage.cards.decks.Deck;
 import mage.choices.Choice;
+import mage.choices.ChoiceCreatureType;
 import mage.constants.MultiAmountType;
 import mage.constants.Outcome;
 import mage.constants.PhaseStep;
@@ -129,9 +146,26 @@ public class LLMPlayer extends ComputerPlayer {
     // for cross-thread visibility.
     private volatile String postGameReflection = null;  // reflection text for the web UI debug view
     private volatile String matchReview = null;       // post-game review written for sideboarding
+    // Game the carried review was written for. Transient: a save/replay cannot
+    // prove provenance, and the prompt then labels the review "source unknown"
+    // rather than pretending it is current. The review text itself stays
+    // serialized for the replay view.
+    private transient volatile UUID matchReviewGameId = null;
     private String revisedStrategy = null;   // gameplan for game 2+, written after sideboarding
 
-    // ── Async post-game reflection ──────────
+    // ── Sideboard delivery recovery ──────────────────────────────────────
+    // A client-key prompt the bridge could not DELIVER was never seen by the
+    // model, so re-issuing it cannot double-submit a decision. The sideboard
+    // path used to forfeit the match on that shape for both seats, while the
+    // priority path takes its legal fallback. These two values bound the
+    // sideboard-only re-attempt ladder: waits of 2/4/8/16/30/30 s (90 s total),
+    // and a wait is skipped when it would exceed the budget. Tests shorten them
+    // through {@link #setSideboardDeliveryRecoveryForTest}.
+    private long sideboardDeliveryBudgetMillis = 90_000L;
+    private long[] sideboardDeliveryBackoffMillis =
+            {2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L};
+
+    // ── Async post-game reflection ───────────────────────────────────────
     // The reflection used to run ON the game thread inside won()/lostForced()/
     // quit() (via generatePostGameSummary). A hung/slow provider then either
     // flipped the recorded result to "Game is a draw" or killed the match before
@@ -440,6 +474,7 @@ public class LLMPlayer extends ComputerPlayer {
         this.client.copyDebugState(player.client);
         // Propagate post-game state for match continuity
         this.matchReview = player.matchReview;
+        this.matchReviewGameId = player.matchReviewGameId;
         this.postGameReflection = player.postGameReflection;
         this.revisedStrategy = player.revisedStrategy;
         // Carry gameplan forward; gamePlanComputed stays false so ensureGamePlan()
@@ -656,6 +691,7 @@ public class LLMPlayer extends ComputerPlayer {
             mview.turn = msg.turn;
             mview.phaseStep = msg.phaseStep;
             mview.compactSummary = msg.condensed;
+            mview.reasoningSummarized = msg.thinkingSummarized;
             view.messages.add(mview);
         }
 
@@ -663,6 +699,7 @@ public class LLMPlayer extends ComputerPlayer {
         if (client.isStreamingInProgress()) {
             view.streaming = true;
             view.streamingReasoning = client.getStreamingReasoning();
+            view.streamingReasoningSummarized = client.isThinkingSummarizedDialect();
             view.streamingContent = client.getStreamingContent();
             view.streamingStartedAt = client.getStreamingStartedAt();
         }
@@ -676,6 +713,25 @@ public class LLMPlayer extends ComputerPlayer {
     }
     public void setLLMConfig(LLMConfig c) { this.config = c; this.client = new LLMClient(c); }
     public void reconnect() { this.client = new LLMClient(config); }
+
+    /**
+     * Test hook (overridden harness only): shorten the sideboard
+     * undelivered-prompt recovery so the re-attempt ladder runs in
+     * milliseconds instead of the production 2/4/8/16/30/30 s (90 s budget).
+     * Guarded by {@link #isTestHarness()} so a live seat can never silently
+     * shorten or disable the recovery.
+     *
+     * @param budgetMillis  total time the whole sideboard phase may spend waiting
+     * @param backoffMillis the wait before each re-attempt, in order
+     */
+    public void setSideboardDeliveryRecoveryForTest(long budgetMillis, long... backoffMillis) {
+        if (!isTestHarness()) {
+            throw new IllegalStateException(
+                    "setSideboardDeliveryRecoveryForTest is a test-only hook");
+        }
+        this.sideboardDeliveryBudgetMillis = Math.max(0L, budgetMillis);
+        this.sideboardDeliveryBackoffMillis = backoffMillis.clone();
+    }
 
     /**
      * Get the replay LLM data map (state index → list of exchanges at that state).
@@ -1035,6 +1091,71 @@ public class LLMPlayer extends ComputerPlayer {
         return lower.equals("yes") || lower.equals("no");
     };
 
+    /** Normalised form of a prompt option label: trimmed, lower-cased. */
+    private static String normalizeOptionLabel(String label) {
+        return label == null ? "" : label.trim().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * Maps ONE answer line to the yes/no decision it expresses.
+     * <p>
+     * Accepts the literal words "yes"/"no" and — when the prompt printed them on
+     * its {@code YES:} / {@code NO:} lines — the two custom option labels (Domri
+     * "Red"/"Green", Forsaken Crossroads "Untap"/"Scry 1", Heads/Tails), trimmed
+     * and case-insensitive. Answering with the DISPLAYED label is a legitimate
+     * reading of the prompt; before this mapping it failed {@code YES_NO_VALIDATOR}
+     * and the seat forfeited on {@code llm_format_forfeit}.
+     * <p>
+     * Returns null when the line expresses neither, so the caller keeps its strict
+     * correction/forfeit path for genuinely malformed answers.
+     */
+    private static Boolean parseYesNoAnswer(String line, String trueText, String falseText) {
+        if (line == null) return null;
+        String answer = normalizeOptionLabel(line);
+        if (answer.isEmpty()) return null;
+        // The reserved words always mean yes/no, even when a label happens to be
+        // spelled the same way; every other displayed option text is matched below.
+        if (answer.equals("yes")) return Boolean.TRUE;
+        if (answer.equals("no")) return Boolean.FALSE;
+        String trueLabel = normalizeOptionLabel(trueText);
+        String falseLabel = normalizeOptionLabel(falseText);
+        if (!trueLabel.isEmpty() && answer.equals(trueLabel)) return Boolean.TRUE;
+        if (!falseLabel.isEmpty() && answer.equals(falseLabel)) return Boolean.FALSE;
+        return null;
+    }
+
+    /**
+     * Yes/no validator for a question that PRINTS custom option labels
+     * ({@code YES: Heads} / {@code NO: Tails}).
+     * <p>
+     * The plain {@link #YES_NO_VALIDATOR} accepts only the literal words, so a model
+     * answering the label it was shown burned both {@link #YES_NO_FORMAT_NUDGES} and
+     * lost the game through {@code forfeitOnYesNoFormatDisobedience} (latent, high
+     * severity: real callers are Forsaken Crossroads "Untap"/"Scry 1" and Domri
+     * "Red"/"Green"). This validator accepts "yes"/"no" plus the two displayed
+     * labels — nothing else — so the strict correction/forfeit path stays in force.
+     */
+    private static final class LabeledYesNoValidator implements java.util.function.Predicate<String> {
+        private final String trueText;
+        private final String falseText;
+
+        LabeledYesNoValidator(String trueText, String falseText) {
+            this.trueText = trueText;
+            this.falseText = falseText;
+        }
+
+        @Override
+        public boolean test(String answer) {
+            return parseYesNoAnswer(answer == null ? null : answer.trim(), trueText, falseText) != null;
+        }
+
+        /** Format hint naming every accepted word, for the correction prompt. */
+        String formatHint() {
+            return "\"yes\" or \"no\" (or the displayed option label \"" + trueText
+                    + "\" / \"" + falseText + "\")";
+        }
+    }
+
     /**
      * Format-correction rounds every prompt gets. One was the unconditional
      * behaviour since the correction path was added; a strict yes/no question
@@ -1110,6 +1231,9 @@ public class LLMPlayer extends ComputerPlayer {
         if (validator instanceof RangedNumberValidator) {
             return ((RangedNumberValidator) validator).formatHint();
         }
+        if (validator instanceof LabeledYesNoValidator) {
+            return ((LabeledYesNoValidator) validator).formatHint();
+        }
         if (validator == ACTION_NUMBER_VALIDATOR) return "a single number (e.g. \"3\" or \"0\")";
         if (validator == SIMPLE_NUMBER_VALIDATOR) return "a single number (e.g. \"3\" or \"1\")";
         if (validator == COMMA_NUMBERS_VALIDATOR) return "comma-separated numbers (e.g. \"1,4\" or \"3\")";
@@ -1132,15 +1256,38 @@ public class LLMPlayer extends ComputerPlayer {
      * generic correction, throw, and let the engine award the OPPONENT a technical win
      * by life total.
      *
+     * <p>
+     * Confirmed: the correction used to be sent STANDALONE,
+     * carrying only the range/scheme while the prompt that printed the menu was
+     * never in conversation history ({@code LLMClient.chatConversation} stores
+     * only the compact summary). A hint that says "1-N = the listed actions"
+     * without the list guarantees a guess — measured live: the model answered
+     * "I don't have the actual available actions list shown". The decision prompt
+     * is therefore re-attached VERBATIM under
+     * {@code === ORIGINAL DECISION PROMPT ===} (the same contract the combat
+     * corrections use), never truncated: for a priority decision it carries the
+     * numbered {@code === AVAILABLE ACTIONS ===} list, and for a yes/no decision
+     * when nudging a yes/no answer, it carries the question, source and rules the model is
+     * being asked to answer with one word.
+     *
      * @param previousAnswer the already-stripped answer being corrected
      * @param correction     1-based index of this correction round
      * @param maxCorrections how many rounds the caller allows
+     * @param originalPrompt the decision prompt that produced the answer
      */
     private static String formatCorrectionPrompt(java.util.function.Predicate<String> validator,
-                                                 String previousAnswer, int correction, int maxCorrections) {
+                                                 String previousAnswer, int correction, int maxCorrections,
+                                                 String originalPrompt) {
         String quoted = previousAnswer == null ? "" : previousAnswer;
+        String originalContext = "";
+        if (originalPrompt != null && !originalPrompt.trim().isEmpty()) {
+            originalContext = "=== ORIGINAL DECISION PROMPT ===\n"
+                    + originalPrompt
+                    + "\n=== END ORIGINAL DECISION PROMPT ===\n\n";
+        }
         if (validator == YES_NO_VALIDATOR) {
-            return "Your previous answer was: \"" + quoted + "\"\n"
+            return originalContext
+                    + "Your previous answer was: \"" + quoted + "\"\n"
                     + "That answer is not in the required format. This is a strict yes/no question: "
                     + "reply with exactly the single word \"yes\" or exactly the single word \"no\" — "
                     + "nothing else (no reasoning, no explanation, no punctuation, no preamble, "
@@ -1149,11 +1296,38 @@ public class LLMPlayer extends ComputerPlayer {
                             ? "\nThis is correction " + correction + " of " + maxCorrections + "."
                             : "");
         }
+        if (validator instanceof LabeledYesNoValidator) {
+            // Same strict one-word contract as YES_NO_VALIDATOR, but the accepted set
+            // also names the two labels the prompt displayed — a model that answered
+            // "Heads" once gets told exactly which words are legal, not just "yes/no".
+            LabeledYesNoValidator labeled = (LabeledYesNoValidator) validator;
+            return originalContext
+                    + "Your previous answer was: \"" + quoted + "\"\n"
+                    + "That answer is not in the required format. This is a strict yes/no question: "
+                    + "reply with exactly one of \"" + labeled.trueText + "\", \"" + labeled.falseText
+                    + "\", \"yes\" or \"no\" — nothing else (no reasoning, no explanation, no punctuation, "
+                    + "no preamble, no \"Decision:\" prefix)."
+                    + (maxCorrections > 1
+                            ? "\nThis is correction " + correction + " of " + maxCorrections + "."
+                            : "");
+        }
         String formatHint = formatHintFor(validator);
-        return "Your previous answer was: \"" + quoted + "\"\n"
+        return originalContext
+                + "Your previous answer was: \"" + quoted + "\"\n"
                 + "That answer is not in the correct format. The expected format is: " + formatHint + ".\n"
                 + "Reply with ONLY the answer in that format — no reasoning, no explanation, "
                 + "no preamble, no \"Decision:\" prefix. Just the answer itself.";
+    }
+
+    /**
+     * Test hook: the exact correction prompt {@code chatAndRecord} sends, so a
+     * test can prove the original decision prompt (menu / yes-no question) rides
+     * with it without driving a provider call.
+     */
+    public static String correctionPromptForTest(java.util.function.Predicate<String> validator,
+                                                 String previousAnswer, int correction, int maxCorrections,
+                                                 String originalPrompt) {
+        return formatCorrectionPrompt(validator, previousAnswer, correction, maxCorrections, originalPrompt);
     }
 
     /**
@@ -1218,6 +1392,28 @@ public class LLMPlayer extends ComputerPlayer {
         return chatAndRecord(game, prompt, compactSummary, promptType, validator);
     }
 
+    /**
+     * Test hook: chatAndRecord with an explicit correction budget, so the strict
+     * yes/no path can be driven with its real {@link #YES_NO_FORMAT_NUDGES} budget
+     * instead of the single default correction.
+     */
+    public LLMResponse chatAndRecordForTest(Game game, String prompt, String compactSummary,
+                                            String promptType,
+                                            java.util.function.Predicate<String> validator,
+                                            int maxFormatCorrections) {
+        return chatAndRecord(game, prompt, compactSummary, promptType, validator, false,
+                maxFormatCorrections);
+    }
+
+    /**
+     * Test hook: atomic snapshot of the decision self-log — the exact lines the
+     * postgame reflection reads. Lets log-fidelity regressions assert on what
+     * analysis will see instead of the live list.
+     */
+    public List<String> selfLogForTest() {
+        return snapshotSelfLog();
+    }
+
 
     /** Strips all leading "Decision:" prefixes that some models add to their
      *  answers. Loops to handle stacked prefixes (e.g. "Decision: Decision: 2"
@@ -1269,7 +1465,7 @@ public class LLMPlayer extends ComputerPlayer {
      * {@code LLMClient.buildAssistantMessage} labels condensed reasoning in
      * conversation history with a {@code [model_reasoning]…[/model_reasoning]}
      * fence. Models mimic that stored format and can emit the fence inside
-     * their own answer; a card-name parser splits on {@code [;\n]+}, so a
+     * their own answer; a card-name parser splits on {@code [,;\n]+}, so a
      * stray fence token would be treated as a card name — observed as
      * "[model_reasoning]" reported back in the large-search retry prompt
      * ("The following card names were not recognized"). Strip the whole
@@ -1311,6 +1507,72 @@ public class LLMPlayer extends ComputerPlayer {
         }
         if (validator.test(answer)) return true;
         return validator.test(firstLineOf(answer));
+    }
+
+    /**
+     * Decide whether a completion that the provider routed ENTIRELY into the
+     * reasoning channel may become this decision's answer (confirmed).
+     * <p>
+     * The promotion exists for one provider shape: glm-5.3-flash @ opencode
+     * zen/go streams the whole decision — including "Keep — Two lands, …" — into
+     * {@code reasoning_content} and leaves {@code content} empty. It is safe only
+     * because that text IS the response; it is NOT safe as a general
+     * "content empty → use the chain of thought" rule, because an ordinary
+     * reasoning-only completion then lands in the numeric/menu parser. Measured
+     * live: a promoted paragraph starting "Turn 19, …" dispatched action index 19,
+     * and the literal word "thought" became an answer.
+     * <p>
+     * Gate:
+     * <ul>
+     *   <li>{@code validator == null} (free-text decision) → promote the reasoning
+     *       text unchanged, exactly as before;</li>
+     *   <li>otherwise the FIRST LINE must already be a valid answer (numeric/menu
+     *       validators are first-line-bound and never accept prose), and the
+     *       promoted answer is that line — the blob never reaches a parser;</li>
+     *   <li>a strict yes/no or keep/mulligan decision additionally accepts an
+     *       UNAMBIGUOUS leading decision word ("Keep — Two lands, …" → "keep"),
+     *       which preserves the whole-completion recovery that the promotion was
+     *       written for;</li>
+     *   <li>anything else returns null: the caller must treat the completion as an
+     *       EMPTY answer and descend the empty-answer ladder instead of spending
+     *       the format correction on prose.</li>
+     * </ul>
+     */
+    public static String promotedReasoningAnswer(java.util.function.Predicate<String> validator,
+                                                 String reasoning) {
+        if (reasoning == null || reasoning.trim().isEmpty()) return null;
+        if (validator == null) return reasoning;   // free-text prompts keep promoting
+        String firstLine = stripDecisionPrefix(firstLineOf(reasoning));
+        if (validator.test(firstLine)) return firstLine;
+        // Whole-text form (single-line completions, "1, 2", …). Numeric and menu
+        // validators are format-bound to the first line, so this cannot smuggle
+        // prose into them.
+        if (validator.test(reasoning)) return reasoning;
+        return coerceDecisionWord(validator, firstLine);
+    }
+
+    /**
+     * Deterministic coercion for the two one-word decisions, restricted to an
+     * UNAMBIGUOUS leading word: "Keep — Two lands, one producing {C}" → "keep",
+     * "No — the cost is too high" → "no". "Not really" / "Maybe keep" yield
+     * null (ambiguous — the ladder must take over). Never used for numeric or
+     * menu validators: those must receive a number, never prose.
+     */
+    private static String coerceDecisionWord(java.util.function.Predicate<String> validator, String firstLine) {
+        if (validator != YES_NO_VALIDATOR && validator != KEEP_MULLIGAN_VALIDATOR) return null;
+        if (firstLine == null) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^\\s*([A-Za-z]+)").matcher(firstLine);
+        if (!m.find()) return null;
+        String word = m.group(1).toLowerCase();
+        if (validator == YES_NO_VALIDATOR) {
+            if (word.equals("yes")) return "yes";
+            if (word.equals("no")) return "no";
+            return null;
+        }
+        if (word.equals("keep")) return "keep";
+        if (word.equals("mulligan")) return "mulligan";
+        return null;
     }
 
     private LLMResponse chatAndRecord(Game game, String prompt, String compactSummary, String promptType) {
@@ -1430,8 +1692,25 @@ public class LLMPlayer extends ComputerPlayer {
      *     (derived from the HTTP status when it knows it).
      *   - HttpStatusException: 429/5xx retryable (existing rule).
      *   - everything else (network IOException, empty answer): retryable.
+     *
+     * Client-key policy: the bridge timeout is
+     * the ONE exception to "network failures retry". The request reached the
+     * seat owner's browser and the browser never answered; a re-issued prompt
+     * can reach a browser that attached after dispatch, but a frozen/dead key
+     * holder answers none of them. Retrying burns 5 × timeoutSeconds (50 min
+     * at the 600 s default) per decision, so the first client-key timeout is
+     * TERMINAL. See {@link #isClientKeyBridgeTimeout(Throwable)}.
+     *
+     * The same rule covers a bridge that has no session at all for this seat
+     * ("No browser session"): the key holder is gone, so re-dispatching the
+     * prompt can only fail again. Both shapes are classified by
+     * {@link #isTerminalSeatFailure(Throwable)}; the retry ladder is for
+     * transient provider faults, not for a dead seat.
      */
-    protected static boolean isRetryable(Throwable t) {
+    protected boolean isRetryable(Throwable t) {
+        if (isTerminalSeatFailure(t)) {
+            return false;
+        }
         for (Throwable cur = t; cur != null; cur = cur.getCause()) {
             if (cur instanceof mage.interfaces.LLMBridgeRegistry.BrowserCallException) {
                 mage.interfaces.LLMBridgeRegistry.BrowserCallException bce =
@@ -1447,6 +1726,78 @@ public class LLMPlayer extends ComputerPlayer {
         // No typed exception in the chain: empty-answer RuntimeExceptions and
         // IOExceptions (network drop) retry.
         return true;
+    }
+
+    /**
+     * True when {@code t} is the client-key bridge's call timeout: the prompt
+     * was dispatched to the seat owner's browser (or its proxy session) and no
+     * answer arrived inside {@code config.timeoutSeconds}.
+     *
+     * <p>{@code LLMClient.sendViaBridge} raises this shape as an
+     * {@code IOException("Browser LLM call timed out after Ns")} whose cause is
+     * a {@link java.util.concurrent.TimeoutException}; the ladder and
+     * {@code LLMClient.chat} preserve that cause chain. The config gate keeps
+     * the rule scoped to client-key seats — an ordinary provider socket
+     * timeout is still the retry ladder's business.
+     *
+     * <p>Deliberately classified TERMINAL: a browser that is merely attaching
+     * late is served by ONE re-issue (see the deck-assessment loop in
+     * {@code ensureGamePlan}), but a frozen key holder answers none of five
+     * 600 s attempts. The measured prod shape was 5 × 600 s + backoff per
+     * decision.
+     */
+    protected boolean isClientKeyBridgeTimeout(Throwable t) {
+        if (config == null || !config.isUseClientKey()) {
+            return false;
+        }
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.util.concurrent.TimeoutException) {
+                return true;
+            }
+            // Guard against (illegal) self-referential cause chains.
+            if (cur.getCause() == cur) break;
+        }
+        return false;
+    }
+
+    /**
+     * True when {@code t} means "this client-key seat has no live key holder":
+     * either the seat-owner's browser received the prompt and never answered
+     * ({@link #isClientKeyBridgeTimeout}), or the bridge has no session for the
+     * seat at all — {@code LLMBridgeRegistry.request} raises
+     * {@code IllegalStateException("No browser session for LLM seat …")} when the
+     * transport reports {@code deliver() == false}, and
+     * {@code LLMClient.sendViaBridge} wraps it as
+     * {@code IOException("LLM bridge unavailable: No browser session for LLM seat …")}.
+     *
+     * <p>Both shapes are TERMINAL for a client-key seat: the prompt is re-issued
+     * to a bridge that cannot deliver it, so the retry ladder can only burn
+     * attempts. The config gate keeps the rule scoped to
+     * client-key seats — a server-key seat never reaches the bridge, and an
+     * ordinary provider failure (empty answer, non-retryable HTTP) stays the
+     * existing play-on / auto-restore path.
+     *
+     * <p>Message matching (not a type test) because the registry raises a plain
+     * {@code IllegalStateException} across the Mage.Common module boundary; the
+     * exact string is pinned by {@code LLMTargetChoiceTerminalSeatTest} and by
+     * the existing bridge/route tests.
+     */
+    protected boolean isTerminalSeatFailure(Throwable t) {
+        if (isClientKeyBridgeTimeout(t)) {
+            return true;
+        }
+        if (config == null || !config.isUseClientKey()) {
+            return false;
+        }
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            String m = cur.getMessage();
+            if (m != null && m.contains("No browser session for LLM seat")) {
+                return true;
+            }
+            // Guard against (illegal) self-referential cause chains.
+            if (cur.getCause() == cur) break;
+        }
+        return false;
     }
 
     /**
@@ -1519,7 +1870,13 @@ public class LLMPlayer extends ComputerPlayer {
         }
 
         LLMResponse resp;
-        if (validator != null && terseAnswerStop && !config.isAskReason()) {
+        // A thinking seat must NOT receive the terse stop: providers can apply
+        // `stop` inside the REASONING stream, so generation halts at the first
+        // newline of the chain of thought and the answer channel is never reached.
+        // The first-line validators below already read only the first line, so the
+        // stop is redundant for answer hygiene. Non-thinking seats keep it unchanged.
+        if (validator != null && terseAnswerStop && !config.isAskReason()
+                && !config.isThinkingEnabled()) {
             // Terse-answer contract: when a strict format validator is present,
             // cut continuation text at the first newline so validators see ONLY
             // "3" not "3\nActually let me reconsider...". Verified honored by
@@ -1529,7 +1886,8 @@ public class LLMPlayer extends ComputerPlayer {
             markNextCallTerse();
         }
         try {
-            resp = chatAndRecordWithRetry(prompt, compactSummary, promptType, turn, phaseStep);
+            resp = chatAndRecordWithRetryAndValidator(prompt, compactSummary, promptType, turn, phaseStep,
+                    null, validator);
         } finally {
             // The terse flag is one-shot and normally consumed by the ladder's first
             // provider call. This guard scopes it to THIS decision: any path that
@@ -1589,7 +1947,7 @@ public class LLMPlayer extends ComputerPlayer {
                 String formatHint = formatHintFor(validator);
                 // Quote the already-stripped answer so the model doesn't see/copy a prefix
                 String correctionPrompt = formatCorrectionPrompt(validator, candidate.answer,
-                        correction, maxFormatCorrections);
+                        correction, maxFormatCorrections, prompt);
                 // Format failures are the same overthinking symptom the empty-answer
                 // ladder handles — descend one rung for the correction call so the
                 // model gets a smaller thinking budget and a stronger nudge to answer
@@ -1600,16 +1958,18 @@ public class LLMPlayer extends ComputerPlayer {
                 // history — future prompts AND the webui/transcripts read it).
                 String correctionSummary = "Retry of the " + promptType + " decision — previous answer "
                         + "was not in the required format (" + formatHint + ").";
-                if (terseAnswerStop && !config.isAskReason()) {
+                if (terseAnswerStop && !config.isAskReason()
+                        && !config.isThinkingEnabled()) {
                     // A correction is itself a strict-format request: cut continuation
                     // text at the first newline for it too, the same contract the first
-                    // call gets above.
+                    // call gets above. Thinking seats are excluded because the stop
+                    // can truncate their reasoning stream before any answer is emitted.
                     markNextCallTerse();
                 }
                 LLMResponse corrected;
                 try {
-                    corrected = chatAndRecordWithRetryWithEffort(correctionPrompt, correctionSummary,
-                            promptType + "-corrected", turn, phaseStep, correctionEffort);
+                    corrected = chatAndRecordWithRetryAndValidator(correctionPrompt, correctionSummary,
+                            promptType + "-corrected", turn, phaseStep, correctionEffort, validator);
                 } finally {
                     // Same one-decision scope as the first call above: a correction
                     // that never reaches the ladder must not leave the flag set.
@@ -1643,6 +2003,34 @@ public class LLMPlayer extends ComputerPlayer {
         }
 
         return resp;
+    }
+
+    /**
+     * Carry the decision's answer validator into the retry ladder while
+     * keeping both protected override seams intact: the first attempt still goes
+     * through {@link #chatAndRecordWithRetry} and a correction with an effort
+     * override still goes through {@link #chatAndRecordWithRetryWithEffort}, so
+     * test subclasses that override either one keep intercepting.
+     * <p>
+     * The validator is what makes a reasoning-channel promotion safe: the ladder
+     * promotes a reasoning-only completion ONLY when it passes (or deterministically
+     * coerces to) that validator, and otherwise treats the call as an empty answer
+     * and descends the ladder.
+     */
+    private LLMResponse chatAndRecordWithRetryAndValidator(String prompt, String compactSummary,
+                                                          String promptType, Integer turn, String phaseStep,
+                                                          String baseEffortOverride,
+                                                          java.util.function.Predicate<String> validator) {
+        currentDecisionValidator.set(validator);
+        try {
+            if (baseEffortOverride == null) {
+                return chatAndRecordWithRetry(prompt, compactSummary, promptType, turn, phaseStep);
+            }
+            return chatAndRecordWithRetryWithEffort(prompt, compactSummary, promptType, turn, phaseStep,
+                    baseEffortOverride);
+        } finally {
+            currentDecisionValidator.remove();
+        }
     }
 
     /**
@@ -1713,6 +2101,12 @@ public class LLMPlayer extends ComputerPlayer {
         }
         boolean lastFailureWasEmptyAnswer = false;
         Throwable lastException = null;
+        // Empty answers rejected during THIS decision (reasoning-prose rejections,
+        // truncation, genuine blanks). The self-log already carries one failure
+        // line per rejection; this counter exists so a later accepted attempt can
+        // write ONE bounded recovery line instead of leaving analysis to read the
+        // rejection as a lost decision.
+        int emptyAnswerRejections = 0;
         for (int attempt = 1; attempt <= LLM_MAX_RETRIES; attempt++) {
             String effortOverride;
             if (attempt == 1) {
@@ -1808,22 +2202,53 @@ public class LLMPlayer extends ComputerPlayer {
                 // correction / parser chain a content-channel answer would have hit, so
                 // nothing is invented. A genuine empty answer (both channels blank) falls
                 // through to the empty-answer ladder and the terminal concede.
+                //
+                // Confirmed: the promotion must be VALIDATOR-AWARE.
+                // A reasoning-only completion is the decision only for the provider shape
+                // above; for a numeric/menu decision the same branch used to hand a CoT
+                // paragraph to the number parser (a promoted "Turn 19, …" dispatched action
+                // index 19; the literal "thought" became an answer). When the decision has
+                // a validator and the promoted text is not a valid answer (nor
+                // deterministically coercible — see promotedReasoningAnswer), the call is
+                // treated as an EMPTY answer: the empty-answer nudge fires and the
+                // reasoning-effort ladder descends, instead of spending the single format
+                // correction on prose.
                 boolean lengthTruncated = "length".equalsIgnoreCase(resp.finishReason);
                 if (resp.answer.trim().isEmpty()
                         && !lengthTruncated
                         && resp.thinking != null && !resp.thinking.trim().isEmpty()) {
-                    String recoveredFirstLine = firstLineOf(resp.thinking);
-                    logger.warn("LLM answer channel was empty but the reasoning channel carried the"
-                            + " response (attempt " + attempt + "/" + LLM_MAX_RETRIES + ", "
-                            + resp.thinking.length() + " chars, finish_reason=" + resp.finishReason
-                            + ") — provider routed the completion to the reasoning field"
-                            + " (glm-5.3-flash@zen shape); recovering it"
-                            + " as the answer for this '" + promptType + "' decision."
-                            + " First line: '" + recoveredFirstLine + "'");
-                    addSelfLog("LLM answer was empty but reasoning held the decision '"
-                            + recoveredFirstLine + "' — recovered from the reasoning channel.");
-                    resp = new LLMResponse(resp.thinking, resp.thinking, resp.usage,
-                            resp.statedReason, resp.finishReason);
+                    java.util.function.Predicate<String> decisionValidator = currentDecisionValidator.get();
+                    String promoted = promotedReasoningAnswer(decisionValidator, resp.thinking);
+                    if (promoted == null) {
+                        logger.warn("LLM answer channel was empty and the reasoning channel carried"
+                                + " prose that is not a valid answer for this '" + promptType
+                                + "' decision (attempt " + attempt + "/" + LLM_MAX_RETRIES
+                                + ", " + resp.thinking.length() + " chars, finish_reason="
+                                + resp.finishReason + ") — treating it as an EMPTY answer and"
+                                + " descending the empty-answer ladder (numeric/menu decisions must"
+                                + " never receive reasoning prose). First line: '"
+                                + firstLineOf(resp.thinking) + "'");
+                        addSelfLog("LLM answer was empty; the reasoning-channel text was rejected by"
+                                + " this decision's validator (prose, not an answer) — retrying as an"
+                                + " empty answer instead of correcting prose.");
+                        resp = new LLMResponse(resp.thinking, "", resp.usage,
+                                resp.statedReason, resp.finishReason);
+                    } else {
+                        boolean coerced = !promoted.equals(resp.thinking);
+                        logger.warn("LLM answer channel was empty but the reasoning channel carried the"
+                                + " response (attempt " + attempt + "/" + LLM_MAX_RETRIES + ", "
+                                + resp.thinking.length() + " chars, finish_reason=" + resp.finishReason
+                                + ") — provider routed the completion to the reasoning field"
+                                + " (glm-5.3-flash@zen shape); recovering it"
+                                + " as the answer for this '" + promptType + "' decision"
+                                + (decisionValidator == null ? "" : " (gated by the decision validator"
+                                        + (coerced ? ", coerced to the leading decision word" : "") + ")")
+                                + ". Promoted answer: '" + promoted + "'");
+                        addSelfLog("LLM answer was empty but reasoning held the decision '"
+                                + promoted + "' — recovered from the reasoning channel.");
+                        resp = new LLMResponse(resp.thinking, promoted, resp.usage,
+                                resp.statedReason, resp.finishReason);
+                    }
                 }
                 if (resp.answer.trim().isEmpty()) {
                     // The model produced reasoning but no answer — it exhausted
@@ -1884,10 +2309,20 @@ public class LLMPlayer extends ComputerPlayer {
                         thinkInfo = " (" + reasoningTokens + " reasoning tokens billed, no answer produced"
                                 + " — reasoning text hidden by provider)";
                     } else {
-                        thinkInfo = " (no reasoning reported either)";
+                        thinkInfo = emptyAnswerBillingInfo(resp);
                     }
                     lastFailureWasEmptyAnswer = true;
+                    emptyAnswerRejections++;
                     throw new RuntimeException("LLM returned empty answer (attempt " + attempt + ")" + thinkInfo);
+                }
+                // Decision accepted on this attempt. If the ladder earlier rejected
+                // one or more empty answers, write ONE bounded recovery line so the
+                // postgame analysis can tell a hard-won decision from a lost one.
+                // A first-attempt success writes nothing.
+                if (emptyAnswerRejections > 0) {
+                    addSelfLog("Recovered on attempt " + attempt + " after "
+                            + emptyAnswerRejections + " empty answer"
+                            + (emptyAnswerRejections == 1 ? "" : "s") + ".");
                 }
                 return resp;
             } catch (Throwable e) {
@@ -1927,10 +2362,42 @@ public class LLMPlayer extends ComputerPlayer {
                 + " attempts. Last error: " + lastException.getMessage(), lastException);
     }
 
+    /**
+     * Diagnostic suffix for the empty-answer rejection when the response carried
+     * neither reasoning text nor a reasoning-token count.
+     *
+     * <p>"{@code no reasoning reported either}" was wrong on endpoints that never
+     * report {@code reasoning_tokens} (ollama.com: measured 2,793 completion
+     * tokens with {@code reasoning=None} while the model had clearly reasoned and
+     * been billed for it), so the message asserted the opposite of what happened.
+     * Billed completion tokens are the provider-agnostic evidence that a
+     * completion was produced: when they are present and positive, report them.
+     * The old wording is kept only for a response with no usage object at all or
+     * a zero token count, where no billing evidence exists.
+     */
+    static String emptyAnswerBillingInfo(LLMResponse resp) {
+        Integer completionTokens = (resp.usage != null) ? resp.usage.completionTokens : null;
+        if (completionTokens != null && completionTokens > 0) {
+            return " (" + completionTokens
+                    + " completion tokens billed, reasoning text not returned)";
+        }
+        return " (no reasoning reported either)";
+    }
+
     // Format-correction prompts demand a single-token answer; the stop sequence
     // cuts any continuation so validators see ONLY the answer, not "3\nActually..."
     private static final String TERSE_STOP = "\n";
     private static final ThreadLocal<Boolean> nextCallTerse = new ThreadLocal<>();
+
+    /**
+     * The answer validator of the decision currently being asked, carried from
+     * {@code chatAndRecord} (which owns it) into the real retry ladder so a
+     * reasoning-channel promotion can be gated by it. Thread-local
+     * because one player object answers on its own game thread and the ladder's
+     * signature is a protected test-override seam that must not change.
+     */
+    private static final ThreadLocal<java.util.function.Predicate<String>> currentDecisionValidator =
+            new ThreadLocal<>();
 
     /**
      * Mark the NEXT chatConversation on this thread as terse-answer: emit
@@ -2271,7 +2738,10 @@ public class LLMPlayer extends ComputerPlayer {
             }
         }
 
-        // Inject personality (enabled by default; toggle with xmage.llm.personality_enabled)
+        // Inject personality only when explicitly enabled. OFF by default: a
+        // personality section adds prompt noise and confounds model-vs-model
+        // comparison. Opt in per seat (personalityEnabled) or with
+        // -Dxmage.llm[2].personality_enabled=true.
         if (config.isPersonalityEnabled()) {
             String personalityName = config.getPersonalityName();
             if (personalityName == null || personalityName.isEmpty()) {
@@ -2383,9 +2853,10 @@ public class LLMPlayer extends ComputerPlayer {
         // DECK_ASSESSMENT_SYSTEM_PROMPT + cachedAssessmentPrompt.
         final String assessmentFullPrompt =
                 DECK_ASSESSMENT_SYSTEM_PROMPT + "\n\n" + cachedAssessmentPrompt;
+        final String assessmentPrompt = cachedAssessmentPrompt;
         LLMResponse assessResp;
         try {
-            assessResp = client.chat(DECK_ASSESSMENT_SYSTEM_PROMPT, cachedAssessmentPrompt);
+            assessResp = chatDeckAssessment(assessmentPrompt);
         } catch (RuntimeException e) {
             if (thrownAfterFullLadder(e)) {
                 // Mulligan/assessment is the ONE path with no retry ladder
@@ -2431,6 +2902,47 @@ public class LLMPlayer extends ComputerPlayer {
                 assessResp.thinking, gamePlan, assessModel);
     }
 
+    /**
+     * The deck-assessment provider call: ONE attempt, plus exactly ONE re-issue
+     * when the first attempt is a client-key bridge timeout.
+     *
+     * <p>Why one retry is the right shape: the proxy does not replay
+     * an in-flight {@code llm_prompt} to a browser that attaches after the
+     * prompt was dispatched, but a RE-ISSUED call reaches the newly attached
+     * socket. Decision prompts already recover this way through the retry
+     * ladder; the assessment is the one pre-game call with no ladder, so a
+     * late-attaching browser used to lose the assessment at +600 s and escape
+     * the mulligan bootstrap into a random technical winner. Exactly two
+     * attempts: the second 600 s timeout means a frozen/dead key holder, and
+     * the outer catch forfeits the seat (terminal, no unbounded ladder).
+     *
+     * <p>Non-timeout failures are rethrown untouched: a provider error or an
+     * empty answer keeps its existing path (terminal when the ladder says so,
+     * otherwise the original throw).
+     */
+    private LLMResponse chatDeckAssessment(String assessmentPrompt) {
+        try {
+            return client.chat(DECK_ASSESSMENT_SYSTEM_PROMPT, assessmentPrompt);
+        } catch (RuntimeException first) {
+            if (!isClientKeyBridgeTimeout(first)) {
+                throw first;
+            }
+            logger.fatal("Deck assessment client-key bridge timeout after "
+                    + config.getTimeoutSeconds() + "s — re-issuing the same prompt once"
+                    + " (a browser that attached after dispatch receives the retry)");
+            try {
+                return client.chat(DECK_ASSESSMENT_SYSTEM_PROMPT, assessmentPrompt);
+            } catch (RuntimeException second) {
+                if (isClientKeyBridgeTimeout(second)) {
+                    logger.fatal("Deck assessment client-key bridge timeout again after "
+                            + config.getTimeoutSeconds() + "s — the seat's browser is not"
+                            + " answering; forfeiting the game (no further attempts)");
+                }
+                throw second;
+            }
+        }
+    }
+
     // ==================================================================
     //  MULLIGAN — LLM-driven with full bootstrap context
     // ==================================================================
@@ -2454,10 +2966,11 @@ public class LLMPlayer extends ComputerPlayer {
             StringBuilder prompt = new StringBuilder();
             prompt.append("=== MULLIGAN DECISION ===\n");
             prompt.append("You are playing a game of Magic: The Gathering.\n");
-            prompt.append("Format: London Mulligan (you always draw 7 cards after a mulligan,\n");
-            prompt.append(" but after you keep, you must put one card on the bottom of your\n");
-            prompt.append(" library for each mulligan you've taken — so keeping after 1\n");
-            prompt.append(" mulligan = 6 cards, 2 mulligans = 5 cards, etc.)\n\n");
+            prompt.append("Format: London Mulligan (you always draw 7 cards after a mulligan.\n");
+            prompt.append(" Right after you answer 'mulligan', the engine asks you to put one\n");
+            prompt.append(" card on the bottom of your library for each mulligan you've taken\n");
+            prompt.append(" — that bottom choice comes before the next keep/mulligan decision,\n");
+            prompt.append(" so keeping after 1 mulligan = 6 cards, 2 mulligans = 5 cards, etc.)\n\n");
             // Decklist is in the system prompt — no need to repeat here.
 
             // Show opponents
@@ -2558,7 +3071,7 @@ public class LLMPlayer extends ComputerPlayer {
      * and strands the table in DUELING — no more silent ghost games).
      */
     // protected (not private) for test access — terminal-failure-endgame classifier pins
-    protected static boolean thrownAfterFullLadder(Throwable t) {
+    protected boolean thrownAfterFullLadder(Throwable t) {
         // chatAndRecordWithRetry wraps its exhausted-ladder throw in
         // "LLM call failed after N attempts" (and the empty-answer variant
         // before it). Those messages are the ladder-exhausted signature.
@@ -2573,8 +3086,8 @@ public class LLMPlayer extends ComputerPlayer {
         return isTerminalNonRetryable(t);
     }
 
-    /** Non-retryable HTTP status (400/401/404 etc.) anywhere in the cause chain. */
-    protected static boolean isTerminalNonRetryable(Throwable t) {
+    /** Non-retryable failure anywhere in the cause chain (4xx HTTP status, client-key bridge timeout). */
+    protected boolean isTerminalNonRetryable(Throwable t) {
         return !isRetryable(t);
     }
 
@@ -2597,23 +3110,36 @@ public class LLMPlayer extends ComputerPlayer {
      * table close. The match then ends cleanly instead of ghosting. The
      * terminal failure is logged loudly (FATAL) — nothing is swallowed.
      *
+     * <p>End reason: a client-key seat whose browser
+     * connection never answered — a bridge timeout, or a transport that finds
+     * no browser session at all ({@link #isTerminalSeatFailure}) — is recorded
+     * as {@link GameEndReason#SEAT_DISCONNECTED}, NOT as {@code llm_failure}:
+     * the provider/model never ran, so a results table must not read it as a
+     * model failure. Any other terminal failure (provider status, exhausted
+     * empty-answer ladder, local parse bug) keeps {@link GameEndReason#LLM_FAILURE}.
+     *
      * @param cause the terminal failure (root cause for the log)
      * @param what  call-site label for the log line
      * @return the benign value the engine callback should return
      */
     private boolean concedeOnTerminalFailure(Game game, Throwable cause, String what) {
         this.lastTerminalFailure = cause;
+        boolean seatGone = isTerminalSeatFailure(cause);
         logger.fatal("LLM terminal failure in " + what + " — conceding game "
                 + game.getId() + " so it ends cleanly (no ghost table). Root cause: "
                 + cause.getMessage(), cause);
         addSelfLog(gameTurnStep(game) + ": TERMINAL LLM FAILURE in " + what
                 + " — conceding the game (" + cause.getMessage() + ")");
-        game.informPlayers(getLogName() + " loses the game (LLM provider failure).");
+        game.informPlayers(getLogName() + (seatGone
+                ? " loses the game (LLM seat disconnected; no answer before the grace period expired)."
+                : " loses the game (LLM provider failure)."));
         // The concede below is the engine's ordinary unwind, which by itself only
         // says "conceded" — indistinguishable from a click-concede or a timeout.
         // Stamp the cause on the state first so GameEndView can report it exactly
         // (and for any seat count, unlike the client's 2-seat log-line heuristic).
-        game.getState().setEndReason(GameEndReason.LLM_FAILURE);
+        game.getState().setEndReason(seatGone
+                ? GameEndReason.SEAT_DISCONNECTED
+                : GameEndReason.LLM_FAILURE);
         concede(game);
         return true;
     }
@@ -2632,6 +3158,51 @@ public class LLMPlayer extends ComputerPlayer {
     }
 
     /**
+     * Single forfeit guard for
+     * every non-priority game-thread callback.
+     *
+     * <p>{@code priority()} keeps its existing pass-priority
+     * fallback ({@link #passPriorityOnUnrecoverable}). Every other callback has
+     * no legal "pass", and letting an exhausted failure escape only produces
+     * {@code GameImpl.playPriority}'s auto-restore (FATAL game error, rollback,
+     * the undone events truncated from the log, then a re-dispatch of the same
+     * unanswerable decision) or, from a step outside the priority loop
+     * (attack/block declaration, cleanup, a resolution yes/no),
+     * {@code GameController.endGameWithError → endWithTechnicalWinner}, which
+     * awards the game by life/time/<b>random</b> with no end reason. The seat
+     * forfeits instead: {@link #concedeOnTerminalFailure} stamps
+     * {@link GameEndReason#SEAT_DISCONNECTED} for a dead client-key connection
+     * and {@link GameEndReason#LLM_FAILURE} for every other terminal failure,
+     * drives the engine's own concede unwind (the opponent is the ordinary
+     * winner) and the normal loss save runs.
+     *
+     * <p>Gate: only a failure the retry ladder actually exhausted —
+     * {@link #thrownAfterFullLadder} (the empty-answer descent message, the
+     * {@code "LLM call failed after N attempts"} wrapper, or a non-retryable
+     * provider status) — or a dead client-key seat
+     * ({@link #isTerminalSeatFailure}) forfeits. An ordinary local parse /
+     * prompt-assembly bug matches neither and still fails fast.
+     *
+     * @param what call-site label for the log line (the callback + prompt kind)
+     * @return true when the failure was handled as a forfeit — the caller returns
+     *         its benign "no choice" value; false when the caller must rethrow
+     */
+    private boolean forfeitIfLadderExhausted(Game game, RuntimeException cause, String what) {
+        if (!thrownAfterFullLadder(cause) && !isTerminalSeatFailure(cause)) {
+            return false;
+        }
+        logger.warn("LLM decision unanswerable in " + what + " (game " + game.getId()
+                + ") — empty-answer ladder exhausted, non-retryable provider failure, or"
+                + " dead client-key seat; forfeiting the seat with "
+                + (isTerminalSeatFailure(cause)
+                        ? GameEndReason.SEAT_DISCONNECTED
+                        : GameEndReason.LLM_FAILURE)
+                + " instead of auto-restoring into a technical winner. Cause: " + cause.getMessage());
+        concedeOnTerminalFailure(game, cause, what);
+        return true;
+    }
+
+    /**
      * Terminal-failure guard for a target choice made BEFORE the priority loop.
      * <p>
      * Pre-game choices (starting player, opening-hand action, mulligan bottom
@@ -2644,12 +3215,14 @@ public class LLMPlayer extends ComputerPlayer {
      * ended a 2-seat game as a technical win with a plain "Victory!" dialog).
      * <p>
      * Target selection has no legal "pass", so the seat forfeits:
-     * {@link #concedeOnTerminalFailure} stamps {@link GameEndReason#LLM_FAILURE}
+     * {@link #concedeOnTerminalFailure} stamps
+     * {@link GameEndReason#SEAT_DISCONNECTED} for a dead client-key connection
+     * and {@link GameEndReason#LLM_FAILURE} for every other terminal failure,
      * and drives the engine's own concede unwind, which ends the game with the
      * other seat as the winner.
      * <p>
-     * Two different pre-provider/terminal cases share this funnel, split by
-     * {@code providerCallStarted} (same discriminator as {@code chooseUse}):
+     * Three cases share this funnel, split by {@code providerCallStarted} (same
+     * discriminator as {@code chooseUse}) and by the failure's classification:
      * <ul>
      *   <li><b>before</b> the request was sent — prompt assembly (serializer or
      *       state access while building the prompt), which the retry ladder can
@@ -2658,30 +3231,43 @@ public class LLMPlayer extends ComputerPlayer {
      *       {@link #failPreGamePromptAssembly} (pre-game forfeit, mid-game
      *       rethrow); routing it through the ladder gate below would rethrow it
      *       pre-game and end the game as a technical winner.</li>
-     *   <li><b>after</b> the request was sent — the ladder-gated forfeit stays:
-     *       only an exhausted ladder / non-retryable provider status forfeits,
-     *       so a local parse crash cannot masquerade as a provider failure.</li>
+     *   <li><b>a dead client-key seat</b> (bridge timeout / no browser session),
+     *       mid-game too: there is nothing left to answer the re-dispatched
+     *       decision, so letting it throw only produces
+     *       {@code GameImpl.playPriority}'s FATAL game error + rollback +
+     *       re-dispatch loop.
+     *       The seat forfeits instead, through the same
+     *       {@link #concedeOnTerminalFailure} path priority() uses.</li>
+     *   <li><b>after</b> the request was sent, pre-game — the ladder-gated
+     *       forfeit: only an exhausted ladder / non-retryable provider status
+     *       forfeits, so a local parse crash cannot masquerade as a provider
+     *       failure. Mid-game those still rethrow under the play-on contract.</li>
      * </ul>
      * Transient provider failures still rethrow — the retry ladder owns those.
      *
      * @return the engine's "not chosen" value, so its caller takes the
      *         no-choice branch instead of consuming a target that is not there
      */
-    private boolean failPreGameTargetChoice(Game game, Target target, RuntimeException cause,
-                                            boolean providerCallStarted) {
-        if (!isPreGameChoice(game)) {
-            throw cause;
-        }
+    private boolean failTargetChoice(Game game, Target target, RuntimeException cause,
+                                     boolean providerCallStarted) {
         String prompt = target != null ? target.getMessage(game) : "?";
         if (!providerCallStarted) {
             failPreGamePromptAssembly(game, cause, "pre-game target prompt assembly [" + prompt + "]");
             return false;
         }
-        if (!thrownAfterFullLadder(cause)) {
-            throw cause;
+        // An exhausted empty-answer ladder (or a dead client-key seat)
+        // forfeits the seat, pre-game and mid-game alike. The throw used to
+        // escape into GameImpl.playPriority's auto-restore mid-game; the forfeit
+        // guard replaces that with the engine's own concede unwind
+        // (SEAT_DISCONNECTED for a dead connection, otherwise LLM_FAILURE;
+        // opponent wins, normal loss save). An ordinary local parse/assembly
+        // crash matches neither predicate and still fails fast.
+        String what = (isPreGameChoice(game) ? "pre-game target choice [" : "target choice [")
+                + prompt + "]";
+        if (forfeitIfLadderExhausted(game, cause, what)) {
+            return false;
         }
-        concedeOnTerminalFailure(game, cause, "pre-game target choice [" + prompt + "]");
-        return false;
+        throw cause;
     }
 
     /**
@@ -2693,7 +3279,10 @@ public class LLMPlayer extends ComputerPlayer {
      * the same broken prompt. Pre-game (inside {@code GameImpl.init}) an
      * escaping throw reaches {@code GameController.endGameWithError} →
      * {@code endWithTechnicalWinner}, i.e. a winner by life/time/<b>random</b>:
-     * the same hole the provider-call guards close. The seat forfeits instead.
+     * the same hole the provider-call guards close. The seat forfeits instead
+     * through {@link #concedeOnTerminalFailure}, which stamps
+     * {@link GameEndReason#SEAT_DISCONNECTED} for a dead client-key connection
+     * and {@link GameEndReason#LLM_FAILURE} for every other terminal failure.
      * <p>
      * Mid-game the throw still propagates — play-on semantics
      * leave those to {@code endWithTechnicalWinner}.
@@ -2724,6 +3313,20 @@ public class LLMPlayer extends ComputerPlayer {
      * until the retry budget ran out and the game was killed.
      */
     private transient String lastActionRejectionDetail = null;
+
+    /**
+     * Description of the action the engine rejected on the previous attempt, or
+     * null. {@link #buildActionList} drops it from exactly ONE rebuilt menu so
+     * a deterministic model cannot re-pick it: the final-attempt prompt's
+     * RETRY CONSTRAINT used to only ASK the model not to repeat the entry while
+     * the entry stayed selectable. Reset at the
+     * start of each priority() retry burst, consumed on the next menu build.
+     */
+    private transient ActionEntry retryExcludedAction = null;
+    /** The exact YOUR LAST ACTION FAILED line, re-attached to the one rebuilt prompt
+     * after a rejection so the discriminating text is guaranteed present even when
+     * conversation history summarisation drops it. */
+    private transient String retryFailureLine = null;
 
     @Override
     public boolean priority(Game game) {
@@ -2789,12 +3392,35 @@ public class LLMPlayer extends ComputerPlayer {
         //      path duplicated the escalation and let one unrecoverable decision
         //      end a whole match.
         lastActionRejectionDetail = null;
+        retryExcludedAction = null;
+        retryFailureLine = null;
         for (int attempt = 0; attempt < 3; attempt++) {
             boolean done;
             try {
                 done = promptAndExecute(game, attempt == 2);
             } catch (RuntimeException e) {
                 if (thrownAfterFullLadder(e)) {
+                    // Client-key seat: a bridge timeout means the seat owner's
+                    // browser received the prompt and never answered; a
+                    // "No browser session" failure means the transport has no
+                    // live browser for the seat at all. Unlike a provider
+                    // outage neither is recoverable by playing on — the seat
+                    // has no model behind it, and passing priority only hands
+                    // the same dead seat the next decision (50 min per decision,
+                    // then the same ladder again on the next decision; a dead
+                    // session otherwise auto-passes for the rest of the game
+                    // and the save reads as an ordinary win). Forfeit through
+                    // the engine's ordinary concede unwind so
+                    // GameEndReason.SEAT_DISCONNECTED is stamped, the opponent
+                    // wins, and the save is a normal loss — never a random
+                    // technical winner. Ordinary provider failures (empty
+                    // answers, non-retryable HTTP) keep the approved
+                    // pass-priority semantics below.
+                    if (isTerminalSeatFailure(e)) {
+                        return concedeOnTerminalFailure(game, e,
+                                "priority (client-key seat connection lost after "
+                                        + config.getTimeoutSeconds() + "s)");
+                    }
                     // Terminal provider failure at priority (the both-empty shape:
                     // no content and no reasoning after the full effort descent, or
                     // a non-retryable provider error): take the
@@ -2905,6 +3531,14 @@ public class LLMPlayer extends ComputerPlayer {
             lastGameLogTruncateEpoch = promptState.getGameLogTruncateEpoch();
         }
         String userPrompt = LLMGameSerializer.buildPrompt(game, this.getId(), config, selfLog, lastGameLogSize, actionDescriptions, lastBoardHash, landIdMap);
+        // The rejection line is re-attached to the FIRST rebuilt prompt
+        // unconditionally: the client's conversation copy could be summarised
+        // away or absent, and the model must always see WHY the previous action
+        // failed when the menu changed underneath it.
+        if (retryFailureLine != null) {
+            userPrompt = retryFailureLine + "\n\n" + userPrompt;
+            retryFailureLine = null;
+        }
         // On the LAST retry the model has already been shown the generic
         // "YOUR LAST ACTION FAILED" notice twice and still re-picked a rejected
         // action (a deterministic model repeats itself when the context does not
@@ -2945,38 +3579,37 @@ public class LLMPlayer extends ComputerPlayer {
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END LLM THINKING ===");
         if (config.isVerboseLogging()) logger.info("LLM answer: '" + resp.answer + "'");
 
-        int actionIndex = menu.numberFor(resp.answer);
-        List<UUID> manaPlan = parseManaPlan(resp.answer, landIdMap);
-
-        // If the LLM answered with a non-numeric word (e.g., "yes" or "no")
-        // instead of an action number, interpret it intelligently:
-        // - "yes" → take the first available action (resolve stack, cast, etc.)
-        // - "no"  → pass priority (action 0)
-        // This prevents game crashes when the LLM confuses a triggered ability
-        // yes/no prompt with the action number prompt.
+        // Validation and dispatch must read the SAME menu.
+        // chatAndRecord returns the ORIGINAL answer when every correction round
+        // failed (LLMPlayer.java:1743-1748) — an answer this menu already
+        // rejected. Parsing it anyway is the validation/dispatch disagreement:
+        // menu.numberFor() → parseFirstNumber mines the FIRST INTEGER out of
+        // prose ("Turn 19, opponent's turn …" → 19), so a rejected answer was
+        // still dispatched as an action. Re-validate with the same ActionMenu
+        // before any number is parsed; a still-invalid answer takes the legal
+        // pass fallback instead of a guessed action.
         //
-        // ONLY apply this heuristic when there is exactly 1 non-pass action —
-        // the LLM is clearly answering a binary question. With multiple actions
-        // available, the LLM should be picking a number; interpreting "yes"/"no"
-        // as action 1/0 would silently pick the wrong action.
-        if (actionIndex == -1 && resp.answer != null && menu.actionCount() == 1) {
-            String cleaned = resp.answer.trim().toLowerCase();
-            // Strip any "Decision:" prefixes
-            while (cleaned.startsWith("decision:")) {
-                cleaned = cleaned.substring(9).trim();
+        // The one deliberate non-numeric interpretation stays: a menu with
+        // exactly one real action answered with exactly "yes"/"no" (a model
+        // confusing a trigger prompt with the action prompt). That path matches
+        // a whole word and never mines prose for a number.
+        int actionIndex;
+        if (menu.test(resp.answer)) {
+            actionIndex = menu.numberFor(resp.answer);
+        } else {
+            actionIndex = singleActionYesNoIndex(resp.answer, menu.actionCount());
+            if (actionIndex < 0) {
+                return passPriorityOnUnrecoverable(game,
+                        "LLM priority: answer failed action-menu validation after every format"
+                        + " correction and was NOT parsed for an action number. Answer: '"
+                        + resp.answer + "'. Offered actions: " + menu.actionCount()
+                        + " (selectable numbers: 0-" + menu.maxNumber() + ")."
+                        + " Taking the legal fallback: pass priority.");
             }
-            if ("yes".equals(cleaned) || "y".equals(cleaned)) {
-                // LLM wants to act — take the first action (action 1)
-                actionIndex = 1;
-                logger.warn("LLM answered 'yes' to action prompt — interpreting as action 1. Answer: '"
-                        + resp.answer + "'");
-            } else if ("no".equals(cleaned) || "n".equals(cleaned)) {
-                // LLM wants to decline — pass priority
-                actionIndex = 0;
-                logger.warn("LLM answered 'no' to action prompt — interpreting as pass priority. Answer: '"
-                        + resp.answer + "'");
-            }
+            logger.warn("LLM answered '" + resp.answer + "' to a lone-action prompt — interpreting as "
+                    + (actionIndex == 1 ? "action 1" : "pass priority"));
         }
+        List<UUID> manaPlan = parseManaPlan(resp.answer, landIdMap);
 
         int skipTurnIdx = menu.actionCount() + 1;
         int skipEndStepIdx = menu.actionCount() + 2;
@@ -3004,9 +3637,20 @@ public class LLMPlayer extends ComputerPlayer {
                     "CANCEL ALL SKIPS", null, null, false), game);
         }
         if (menu.isConcedeNumber(actionIndex)) {
+            // The CONCEDE slot (n+5) is INSIDE the ordinary
+            // selectable range — isSelectable() accepts 0..maxNumber(), and
+            // maxNumber() includes the slot — so this branch must never fire on
+            // a bare number alone. A parsed number can be prose (three v1 games:
+            // "…7 cards in hand" == actions+5). Require an explicit confirmation
+            // that defaults to NO; only an exact "yes" concedes.
+            if (!confirmConcede(game)) {
+                // Default NO is a legal action, not an error: pass priority.
+                pass(game);
+                return true;
+            }
             addSelfLog(gameTurnStep(game) + ": CONCEDE");
             if (config.isVerboseLogging())
-                logger.info("LLM chose to CONCEDE");
+                logger.info("LLM chose to CONCEDE (confirmed by an explicit 'yes')");
             return executeAction(new ActionEntry(ActionType.CONCEDE,
                     "CONCEDE", null, null, false), game);
         }
@@ -3095,17 +3739,97 @@ public class LLMPlayer extends ComputerPlayer {
                             .collect(java.util.stream.Collectors.joining(", ")))
                     + "\nReview the current game state and choose a DIFFERENT action.";
             addSelfLog(failMsg);
+            // One WARN per engine action rejection: the failure detail used to
+            // exist only in the transcript, so a clean server log was no proof
+            // of clean play.
+            logger.warn("LLM action rejected by the game engine on " + gameTurnStep(game)
+                    + ": '" + chosen.description + "' — " + hints);
             // Record the concrete rejection (action + engine hint) so the
             // NEXT retry — and the exhausted-retry report — names the real reason
             // instead of a generic "rejected actions". Kept overwrite-per-failure:
             // the final attempt's constraint must reflect the most recent failure.
             lastActionRejectionDetail = "'" + chosen.description + "' (" + hints + ")";
+            // RETRY CONSTRAINT made structural: hide exactly this rejected entry
+            // from the next rebuilt menu (one rebuild only).
+            retryExcludedAction = chosen;
+            retryFailureLine = failMsg;
             if (config.isVerboseLogging())
                 logger.info("Action failed: " + chosen.description + " — will retry");
             client.addFailureMessage(failMsg);
             return false;
         }
         return true;
+    }
+
+    /**
+     * One bounded, explicit confirmation before CONCEDE.
+     * <p>
+     * The CONCEDE number is {@code actionCount + 5}, and the prompt's
+     * selectable range INCLUDES it ({@code maxNumber()}), so
+     * {@code isSelectable()} can never separate "the model asked to concede"
+     * from "the model's prose contained that integer". This helper is the
+     * separation: the engine asks a standalone yes/no question and only an
+     * answer whose FIRST LINE is exactly {@code yes} (case-insensitive, after
+     * stripping "Decision:" prefixes) concedes. Everything else — prose, empty,
+     * "forfeit", a turn number, a provider failure — defaults to NO, and the
+     * caller passes priority.
+     * <p>
+     * Deliberately NOT {@code chooseUse}: that path forfeits the seat when a
+     * strict yes/no answer is not produced (the strict yes/no policy). A confirmation
+     * must bias toward keeping the game alive, so this uses the plain retry
+     * ladder ({@code chatAndRecordWithRetryWithEffort}) with no format
+     * corrections and a default-NO catch. One question per concede attempt;
+     * the answer is recorded in conversation history like any other exchange.
+     */
+    private boolean confirmConcede(Game game) {
+        String prompt = "=== CONCEDE CONFIRMATION ===\n"
+                + "You selected the CONCEDE option. Conceding ends this game IMMEDIATELY — "
+                + "you lose the game and it cannot be undone.\n"
+                + "Question: Do you really concede this game?\n"
+                + "Reply with ONLY the word 'yes' (concede) or the word 'no' (keep playing).\n"
+                + "Any answer other than exactly 'yes' is treated as NO and you keep playing.";
+        LLMResponse resp;
+        try {
+            resp = chatAndRecordWithRetryWithEffort(prompt, "Concede confirmation",
+                    "concede-confirm", game.getTurnNum(), gameStepLabel(game), effortForAttempt(3));
+        } catch (RuntimeException e) {
+            // Default NO. A provider failure on the confirmation question must
+            // never decide the game; the normal terminal-failure policy still
+            // applies to the NEXT real decision.
+            addSelfLog(gameTurnStep(game) + ": CONCEDE confirmation unavailable (" + e.getMessage()
+                    + ") — defaulted to NO, keeping the seat in the game");
+            return false;
+        }
+        String firstLine = resp.answer == null
+                ? "" : firstLineOf(stripDecisionPrefix(resp.answer)).trim();
+        boolean confirmed = "yes".equalsIgnoreCase(firstLine);
+        if (!confirmed) {
+            addSelfLog(gameTurnStep(game) + ": CONCEDE not confirmed (answer '" + firstLine
+                    + "' is not exactly 'yes') — defaulted to NO, passing priority");
+        }
+        return confirmed;
+    }
+
+    /**
+     * The lone deliberate non-numeric interpretation in the priority dispatcher,
+     * extracted so the post-correction re-validation can tell it apart from prose: a menu
+     * with exactly one real action answered with exactly {@code yes}/{@code y}
+     * maps to action 1, exactly {@code no}/{@code n} to pass priority (0).
+     * <p>
+     * This exists because models confuse a triggered-ability yes/no prompt with
+     * the action-number prompt. It matches a whole word only — it never scans
+     * for integers, which is what made the old {@code actionIndex == -1} gate
+     * unsafe once a prose answer could reach the dispatcher.
+     *
+     * @return the coerced index, or -1 when the answer is not an exact yes/no
+     *         word or the menu does not have exactly one real action.
+     */
+    private static int singleActionYesNoIndex(String answer, int actionCount) {
+        if (answer == null || actionCount != 1) return -1;
+        String cleaned = stripDecisionPrefix(answer).trim().toLowerCase(java.util.Locale.ROOT);
+        if ("yes".equals(cleaned) || "y".equals(cleaned)) return 1;
+        if ("no".equals(cleaned) || "n".equals(cleaned)) return 0;
+        return -1;
     }
 
     private String gameTurnStep(Game game) {
@@ -3175,6 +3899,25 @@ public class LLMPlayer extends ComputerPlayer {
         }
     }
 
+    /**
+     * Exact identity of an action entry, used by the one-retry rejection
+     * constraint. Keying on the description alone conflated a kicked/alt-mode
+     * cast with the normal cast of the same card and removed the legal one too,
+     * so every field that distinguishes an offered line participates
+     * (description + zone + card/ability id + alt-cost/no-mana flags + mana plan).
+     */
+    private static boolean sameActionIdentity(ActionEntry a, ActionEntry b) {
+        if (a == null || b == null) return false;
+        return a.actionType == b.actionType
+                && java.util.Objects.equals(a.description, b.description)
+                && java.util.Objects.equals(a.cardOrAbilityId, b.cardOrAbilityId)
+                && java.util.Objects.equals(a.sourceId, b.sourceId)
+                && a.noMana == b.noMana
+                && a.useAltCost == b.useAltCost
+                && java.util.Objects.equals(a.sourceZone, b.sourceZone)
+                && java.util.Objects.equals(a.manaPlan, b.manaPlan);
+    }
+
     // Set by doCastSpell before calling playCard; cleared by choose() after auto-accept
     private boolean pendingAltCost = false;
 
@@ -3197,28 +3940,86 @@ public class LLMPlayer extends ComputerPlayer {
     private int manaFailCount = 0;
 
     private List<ActionEntry> buildActionList(Game game) {
+        // RETRY CONSTRAINT: the engine rejected this exact entry on the previous
+        // attempt; remove it from ONE rebuilt menu so a deterministic model cannot
+        // re-pick it (the final-attempt prompt already says MUST NOT choose it).
+        final ActionEntry retryExcluded = retryExcludedAction;
+        retryExcludedAction = null;
         List<ActionEntry> actions = new ArrayList<>();
         PlayableObjectsList playables = getPlayableObjects(game, Zone.ALL);
 
         // Payable abilities from the hand, computed once. Used to:
-        // - gate cast/alt-cost entries on the card's BASE SpellAbility actually
+        // - gate cast/alt-cost entries on the card's own SpellAbility actually
         //   being payable (getPlayableAmount > 0 is NOT sufficient — it also
         // counts non-cast abilities like cycling);
         // surface hand activated abilities (cycling, channel...) as actions.
         List<ActivatedAbility> handPlayable = getPlayable(game, true, Zone.HAND, false);
         Set<UUID> castableCardIds = new HashSet<>();
+        // The SAME scan that fills castableCardIds keeps the spell
+        // ability itself, keyed by the id the hand loop below matches. The id
+        // set alone cannot answer "is the NORMAL cost payable?" — a card is in
+        // the engine's playable list when ANY cast mode is payable (getPlayable
+        // falls through to canPlayCardByAlternateCost), so Daze {1}{U} with one
+        // Island is "playable" only through its return-an-Island mode.
+        Map<UUID, SpellAbility> castSpellById = new HashMap<>();
+        // Inset spell half (adventure/omen/prepare) by source id.
+        Map<UUID, SpellAbility> insetSpellById = new HashMap<>();
         for (ActivatedAbility ability : handPlayable) {
-            if (ability instanceof SpellAbility
-                    && ((SpellAbility) ability).getSpellAbilityType() == SpellAbilityType.BASE) {
+            if (!(ability instanceof SpellAbility)) {
+                continue;
+            }
+            SpellAbilityType spellAbilityType = ((SpellAbility) ability).getSpellAbilityType();
+            if (isInsetSpellType(spellAbilityType)) {
+                // Adventure/omen/prepare inset half: kept separately so the card
+                // loop can offer it with its OWN cost. The engine's
+                // AdventureCardSpellAbility.canActivate returns false once the card
+                // is exiled "on an adventure", so a used half never reaches here.
+                if (ability.getSourceId() != null) {
+                    insetSpellById.putIfAbsent(ability.getSourceId(), (SpellAbility) ability);
+                }
+                continue;
+            }
+            // A transforming double-faced card in hand is surfaced by
+            // PlayerImpl.getPlayable through its FRONT HALF's TRANSFORMED_LEFT
+            // SpellAbility (DoubleFacedCard.getInnerAbilities adds the left
+            // half's abilities while the main card's own TRANSFORMED ability is
+            // filtered out of Card.getAbilities). Accept the TRANSFORMED family
+            // so Ral, Monsoon Mage / Tamiyo, Inquisitive Student are castable;
+            // the hand loop below also matches the front-half id.
+            if (spellAbilityType != SpellAbilityType.BASE
+                    && spellAbilityType != SpellAbilityType.TRANSFORMED
+                    && spellAbilityType != SpellAbilityType.TRANSFORMED_LEFT) {
+                continue;
+            }
+            if (ability.getSourceId() != null) {
                 castableCardIds.add(ability.getSourceId());
+                castSpellById.putIfAbsent(ability.getSourceId(), (SpellAbility) ability);
             }
         }
 
-        boolean canStillPlayLand = canPlayLand();
+        // Hand land drops: ask the ENGINE whether THIS land play is legal right now
+        // (own main phase, empty stack, land-drop budget — rule 305.6, enforced by
+        // PlayLandAbility.canActivate). The old gate — canPlayLand() plus
+        // playables.getPlayableAmount(cardId) > 0 — is not a land-play test at all:
+        // getPlayableAmount is the card's AGGREGATE playability, so a land that also
+        // has a hand activated ability (Boseiju, Who Endures' Channel) read as
+        // "playable" during an upkeep, "Play land" was offered, and the engine then
+        // rejected it.
+        Set<UUID> landPlayableIds = new HashSet<>();
+        for (ActivatedAbility ability : handPlayable) {
+            if (!(ability instanceof PlayLandAbility) || ability.getSourceId() == null) {
+                continue;
+            }
+            landPlayableIds.add(ability.getSourceId());
+            Card sourceCard = game.getCard(ability.getSourceId());
+            if (sourceCard != null) {
+                // multi-faced land: the hand holds the main card id
+                landPlayableIds.add(sourceCard.getMainCard().getId());
+            }
+        }
         for (UUID cardId : getHand()) {
             Card card = game.getCard(cardId);
-            if (card != null && card.isLand(game) && canStillPlayLand
-                    && playables.getPlayableAmount(cardId) > 0)
+            if (card != null && card.isLand(game) && landPlayableIds.contains(cardId))
                 actions.add(new ActionEntry(ActionType.PLAY_LAND,
                         "Play land: " + card.getName(), cardId, null, false));
         }
@@ -3235,39 +4036,173 @@ public class LLMPlayer extends ComputerPlayer {
         // active player) — see PlayerImpl.getPlayableFromObjectSingle. So a land
         // in this list is playable right now by the engine's own reckoning.
         for (Zone zone : NON_HAND_PLAY_ZONES) {
+            Set<UUID> castFromZoneIds = new HashSet<>();
             for (ActivatedAbility ability : getPlayable(game, true, zone, false)) {
-                if (!(ability instanceof PlayLandAbility)) continue;  // casts/other plays are handled elsewhere
                 UUID cardId = ability.getSourceId();
                 if (cardId == null) continue;
                 Card card = game.getCard(cardId);
-                if (card == null || !card.isLand(game)) continue;
-                actions.add(new ActionEntry(ActionType.PLAY_LAND,
-                        "Play land from " + zone + ": " + card.getName(), cardId, null, false));
+                if (card == null) continue;
+                if (ability instanceof PlayLandAbility) {
+                    if (!card.isLand(game)) continue;
+                    actions.add(new ActionEntry(ActionType.PLAY_LAND,
+                            "Play land from " + zone + ": " + card.getName(), cardId, null, false));
+                    continue;
+                }
+                // Cards the ENGINE says we may cast from a non-hand
+                // zone (Dauthi Voidwalker's "you may play it this turn without
+                // paying its mana cost", impulse draws, "cast from your
+                // graveyard" effects) used to produce no action at all — this
+                // loop only kept PlayLandAbility. The engine's
+                // getPlayable(..., zone, ...) has already applied the
+                // asThough/PLAY_FROM_NOT_OWN_HAND_ZONE approval AND payability,
+                // so enumerating its result never offers every exiled card.
+                // Only the card's own cast modes are taken here: alternative
+                // cast modes (flashback = BASE_ALTERNATE and friends) are
+                // separate abilities that doCastSpell cannot dispatch yet.
+                if (!(ability instanceof SpellAbility)) continue;
+                if (card.isLand(game)) continue;  // land spells cannot be cast
+                SpellAbilityType spellAbilityType = ((SpellAbility) ability).getSpellAbilityType();
+                if (isInsetSpellType(spellAbilityType)) {
+                    // Inset half castable from a non-hand zone. An adventure half
+                    // only reaches here while it is still unused, because its own
+                    // canActivate refuses once the card is exiled "on an adventure".
+                    Card mainCard = card.getMainCard();
+                    if (mainCard instanceof CardWithSpellOption
+                            && ((CardWithSpellOption) mainCard).isSpellCardCastOptionAvailable(game)
+                            && castFromZoneIds.add(ability.getId())) {
+                        actions.add(new ActionEntry(ActionType.CAST_SPELL,
+                                "Cast from " + zone + ": " + mainCard.getName() + " // "
+                                        + ((SpellAbility) ability).getCardName() + " ("
+                                        + insetTypeLabel((SpellAbility) ability) + " "
+                                        + ((SpellAbility) ability).getManaCosts().getText() + ")",
+                                ability.getId(), mainCard.getId(), false, false));
+                    }
+                    continue;
+                }
+                if (spellAbilityType != SpellAbilityType.BASE
+                        && spellAbilityType != SpellAbilityType.TRANSFORMED
+                        && spellAbilityType != SpellAbilityType.TRANSFORMED_LEFT) {
+                    continue;
+                }
+                Card castCard = card.getMainCard();
+                if (!castFromZoneIds.add(castCard.getId())) continue;  // one entry per card
+                actions.add(new ActionEntry(ActionType.CAST_SPELL,
+                        "Cast from " + zone + ": " + castCard.getName()
+                                + " (" + castCard.getManaCost().getText() + ")",
+                        castCard.getId(), null, false, false));
             }
         }
+        // Available mana for the cast-entry payability gate (and for the
+        // alt-cost gate, which must price against the same options). Computed
+        // lazily — a hand with no castable card pays nothing for it.
+        ManaOptions availableMana = null;
         for (UUID cardId : getHand()) {
             Card card = game.getCard(cardId);
-            if (card == null || card.isLand(game)) continue;
-            if (castableCardIds.contains(cardId)) {
-                // Normal cast entry
-                actions.add(new ActionEntry(ActionType.CAST_SPELL,
-                        "Cast: " + card.getName() + " (" + card.getManaCost().getText() + ")",
-                        cardId, null, false, false));
+            if (card == null) continue;
+            // NOTE: the land-play entry for this card is already emitted by the
+            // first hand loop above; this loop only adds cast and activation
+            // entries, and must NOT `continue` for a LAND card — Boseiju, Who
+            // Endures' Channel is a hand-only activated ability printed on a land.
+            if (!card.isLand(game) && isCastableFromHand(castableCardIds, card)) {
+                if (availableMana == null) {
+                    availableMana = getManaAvailable(game);
+                }
 
                 // Separate per-alt-cost entries so LLM can explicitly choose which mode
-                List<String> altCosts = LLMGameSerializer.getAlternativeCostTexts(card, game, getId());
+                List<String> altCosts = LLMGameSerializer.getAlternativeCostTexts(
+                        card, game, getId(), availableMana);
+
+                // The rule ("hide only if genuinely unpayable and no
+                // cost-reduction/free-cast effect applies"): the engine puts a
+                // card in the playable list when ANY cast mode is payable, so a
+                // normal `Cast: Daze ({1}{U})` entry was offered with one
+                // Island — unplayable, while the legal return-an-Island mode
+                // was listed right below it, and models picked the normal one
+                // (verified against the energy-mana review). Suppress
+                // the normal entry only when the BASE cost is unpayable with
+                // the current mana (cost modifiers are applied first, so a
+                // reduction that IS payable keeps the entry) and no applicable
+                // free-cast effect (Omniscience family, controller-scoped)
+                // covers the spell. Never suppress when no alternative-cost
+                // mode is on offer — that entry is the only way to cast the
+                // card. Any probe failure keeps the entry (never hide a legal
+                // normal cast).
+                SpellAbility normalCast = normalCastSpell(castSpellById, card);
+                boolean modalModeLegal = hasLegalModalMode(normalCast, game);
+                if (!modalModeLegal) {
+                    // A modal spell with NO mode whose targets can be chosen right
+                    // now must not be offered at all (a
+                    // Hydroblast with no red spell/permanent was offered twice and
+                    // rejected twice; the seat's "engine bug" was this entry).
+                    if (config.isVerboseLogging()) {
+                        logger.info("buildActionList: suppressed modal cast entry for "
+                                + card.getName() + " — every mode lacks a legal target");
+                    }
+                } else if (altCosts.isEmpty()
+                        || normalCast == null
+                        || isNormalCostPayable(normalCast, availableMana, game)
+                        || hasApplicableFreeCastEffect(normalCast, game)) {
+                    // Normal cast entry. A MODAL spell also states its modes
+                    // here so the model need not recall them from card memory.
+                    actions.add(new ActionEntry(ActionType.CAST_SPELL,
+                            "Cast: " + card.getName() + " (" + card.getManaCost().getText() + ")"
+                                    + modalModesSuffix(normalCast),
+                            cardId, null, false, false));
+                } else if (config.isVerboseLogging()) {
+                    logger.info("buildActionList: suppressed unpayable normal cast entry for "
+                            + card.getName() + " (" + card.getManaCost().getText() + ")"
+                            + " — only an alternative-cost mode is payable");
+                }
+
                 for (int j = 0; j < altCosts.size(); j++) {
                     actions.add(new ActionEntry(ActionType.CAST_SPELL,
                             "Cast: " + card.getName() + " — " + altCosts.get(j),
                             cardId, null, false, true));
                 }
             }
+            // Inset spell half (adventure/omen/prepare): offer it as its own
+            // cast entry with ITS cost and legality, so the affordable half is
+            // visible and labelled ("Cast Brazen Borrower // Petty Theft
+            // (adventure {1}{U})"). A used
+            // half is filtered out by isSpellCardCastOptionAvailable + the
+            // engine's own canActivate gate on the inset ability.
+            SpellAbility insetSpell = insetSpellFor(card, insetSpellById, game);
+            if (insetSpell != null) {
+                boolean insetLegal;
+                try {
+                    // A USED adventure half is refused by the engine: the parent
+                    // card sits in the "On an Adventure" exile zone. Check that
+                    // directly (the engine's own rule) and also let the ability
+                    // decide; when the card's zone bookkeeping is not available
+                    // (test fixtures), payability + the used-half check govern.
+                    insetLegal = insetHalfAvailable(card, insetSpell, game)
+                            && (insetSpell.canActivate(getId(), game).canActivate()
+                                || game.getState().getZone(((CardWithSpellOption) card)
+                                        .getSpellCard().getId()) == null);
+                } catch (RuntimeException probeFailure) {
+                    insetLegal = true;  // never hide a half the engine might accept
+                }
+                if (insetLegal) {
+                    if (availableMana == null) {
+                        availableMana = getManaAvailable(game);
+                    }
+                    if (isNormalCostPayable(insetSpell, availableMana, game)) {
+                        actions.add(new ActionEntry(ActionType.CAST_SPELL,
+                                "Cast: " + card.getName() + " // " + insetSpell.getCardName()
+                                        + " (" + insetTypeLabel(insetSpell) + " "
+                                        + insetSpell.getManaCosts().getText() + ")",
+                                insetSpell.getId(), card.getId(), false, false));
+                    }
+                }
+            }
+
             // Hand activated abilities (cycling, channel, etc.) — previously never
             // offered, leaving mana-screwed players with no visible outs
 
             for (ActivatedAbility ability : handPlayable) {
                 if (!cardId.equals(ability.getSourceId())) continue;
                 if (ability instanceof SpellAbility) continue; // cast entries above
+                if (ability instanceof PlayLandAbility) continue; // the land drop, emitted above
                 if (ability instanceof ActivatedManaAbilityImpl) continue; // auto-handled by payMana
                 actions.add(new ActionEntry(ActionType.ACTIVATE_ABILITY,
                         "Activate: " + card.getName() + " — " + shortRule(ability.getRule()),
@@ -3295,6 +4230,17 @@ public class LLMPlayer extends ComputerPlayer {
                 for (ActivatedAbility ability : abs.values()) {
                     // Skip mana abilities — auto-handled by payMana during spell/ability casting
                     if (ability instanceof ActivatedManaAbilityImpl) continue;
+                    // An activation that taps or sacrifices its own source cannot use
+                    // that source's mana ability to pay its own mana component; the
+                    // engine's playability gate counts it anyway.
+                    if (!canPayOwnSourceActivation(ability, perm, game)) {
+                        if (config.isVerboseLogging()) {
+                            logger.info("buildActionList: Skipping " + perm.getName()
+                                    + " ability '" + shortRule(ability.getRule())
+                                    + "' — mana component not payable without the source's own mana");
+                        }
+                        continue;
+                    }
                     // Skip equip abilities where the equipment is already attached
                     // to the only valid target — re-equipping to the same creature
                     // wastes mana and causes duplicate equip prompts.
@@ -3336,11 +4282,359 @@ public class LLMPlayer extends ComputerPlayer {
                         + ") has playableAmount 0 — abilities not offered to LLM");
             }
         }
+        if (retryExcluded != null) {
+            // RETRY CONSTRAINT made structural, keyed by the EXACT rejected
+            // action (description + zone + card/ability id + alt-cost/no-mana
+            // flags + mana plan), not by the shared description alone. A kicked
+            // or alt-mode cast and its normal cast share one description; the
+            // old key hid both and the legal un-kicked cast vanished from the
+            // rebuilt menu.
+            List<ActionEntry> kept = new ArrayList<>(actions.size());
+            boolean excludedAny = false;
+            for (ActionEntry action : actions) {
+                if (sameActionIdentity(action, retryExcluded)) {
+                    excludedAny = true;
+                    continue;
+                }
+                kept.add(action);
+            }
+            if (excludedAny && retryExcluded.actionType == ActionType.CAST_SPELL) {
+                boolean cardStillCastable = false;
+                for (ActionEntry action : kept) {
+                    if (action.actionType == ActionType.CAST_SPELL
+                            && java.util.Objects.equals(action.cardOrAbilityId, retryExcluded.cardOrAbilityId)) {
+                        cardStillCastable = true;
+                        break;
+                    }
+                }
+                if (!cardStillCastable) {
+                    // The card has ONE cast shape, so this is the kicker/mode case:
+                    // keep the entry, annotated with the rejection, instead of
+                    // removing the only way to cast the card legally. The failure
+                    // line is also re-attached to the prompt unconditionally.
+                    kept.add(new ActionEntry(retryExcluded.actionType,
+                            retryExcluded.description + " (retry: the previous attempt at this cast"
+                                    + " was rejected — re-check cost, mode and targets)",
+                            retryExcluded.cardOrAbilityId, retryExcluded.sourceId,
+                            retryExcluded.noMana, retryExcluded.useAltCost,
+                            retryExcluded.manaPlan, retryExcluded.sourceZone));
+                }
+            }
+            actions = kept;
+            if (config.isVerboseLogging() && actions.size() != 0) {
+                logger.info("buildActionList: applied the engine-rejected action constraint for one retry: "
+                        + retryExcluded.description);
+            }
+        }
         return actions;
     }
 
     private static String shortRule(String rule) {
         return rule != null && rule.length() > 80 ? rule.substring(0, 77) + "..." : rule;
+    }
+
+    /** Char budget for the printed-mode list appended to a modal cast entry. */
+    static final int MODAL_MODE_SUFFIX_BUDGET = 400;
+
+    /**
+     * Make a modal spell's cast entry self-describing — for example,
+     * "Cast: Siege Smash ({1}{R}) — modal, modes: 1) Destroy target artifact |
+     * 2) Target creature gets +3/+2 …". A bare cast entry would leave the model
+     * to recall the modes from card memory, and the mode prompt only arrives
+     * after the cast is committed.
+     *
+     * <p>Canonical numbering (1-based position in the printed mode list, the
+     * same numbers the game log prints as "(mode N)" and chooseMode() uses).
+     * Bounded by {@link #MODAL_MODE_SUFFIX_BUDGET}: the list is clipped with an
+     * explicit " ..." rather than growing the action list without limit.
+     * Empty for a non-modal or single-mode ability.
+     */
+    static String modalModesSuffix(SpellAbility spell) {
+        if (spell == null) return "";
+        Modes modes = spell.getModes();
+        if (modes == null || modes.size() <= 1) return "";
+        StringBuilder sb = new StringBuilder(" — modal, modes: ");
+        int number = 0;
+        int used = 0;
+        for (Mode mode : modes.values()) {
+            String text = mode.getEffects().getText(mode);
+            if (text == null) text = "";
+            String clipped = shortRule(text);
+            if (number > 0 && used + clipped.length() > MODAL_MODE_SUFFIX_BUDGET) {
+                sb.append(" ...");
+                break;
+            }
+            if (number > 0) sb.append(" | ");
+            number++;
+            sb.append(number).append(") ").append(clipped);
+            used += clipped.length();
+        }
+        return sb.toString();
+    }
+
+    /** Whether a spell ability is a card's INSET half (adventure/omen/prepare). */
+    static boolean isInsetSpellType(SpellAbilityType type) {
+        return type == SpellAbilityType.ADVENTURE_SPELL
+                || type == SpellAbilityType.OMEN_SPELL
+                || type == SpellAbilityType.PREPARE_SPELL;
+    }
+
+    /** Label for an inset half in an action-list entry ("adventure", "omen", "prepare"). */
+    static String insetTypeLabel(SpellAbility spell) {
+        if (spell == null) return "inset";
+        switch (spell.getSpellAbilityType()) {
+            case ADVENTURE_SPELL: return "adventure";
+            case OMEN_SPELL: return "omen";
+            case PREPARE_SPELL: return "prepare";
+            default: return "inset";
+        }
+    }
+
+    /**
+     * The card's castable inset half (adventure/omen/prepare), or null when it
+     * has none or the engine reports the half as unavailable (a USED adventure
+     * is refused by the inset ability's canActivate and by
+     * CardWithSpellOption.isSpellCardCastOptionAvailable).
+     */
+    private static SpellAbility insetSpellFor(Card card, Map<UUID, SpellAbility> insetSpellById,
+                                              Game game) {
+        if (!(card instanceof CardWithSpellOption)) return null;
+        CardWithSpellOption optionCard = (CardWithSpellOption) card;
+        if (!optionCard.isSpellCardCastOptionAvailable(game)) return null;
+        // Preferred: the engine's own playable list (it applies payability and
+        // canActivate). The hand-playable scan filters adventure/omen/prepare
+        // halves out, so fall back to the card's own spell option and let the
+        // caller gate it on canActivate + payability.
+        SpellAbility fromPlayable = insetSpellById.get(optionCard.getSpellCard().getId());
+        return fromPlayable != null ? fromPlayable : optionCard.getSpellCard().getSpellAbility();
+    }
+
+    /**
+     * Whether a card's inset half (adventure/omen/prepare) is currently a legal
+     * cast option. A used adventure is excluded by the engine's own rule: the
+     * parent card sits in the "On an Adventure" exile zone.
+     */
+    private boolean insetHalfAvailable(Card card, SpellAbility inset, Game game) {
+        if (!(card instanceof CardWithSpellOption)) return false;
+        CardWithSpellOption optionCard = (CardWithSpellOption) card;
+        if (!optionCard.isSpellCardCastOptionAvailable(game)) return false;
+        if (inset != null && inset.getSpellAbilityType() == SpellAbilityType.ADVENTURE_SPELL) {
+            UUID exileId = mage.abilities.effects.common.ExileAdventureSpellEffect
+                    .adventureExileId(getId(), game);
+            mage.game.ExileZone exileZone = game.getExile().getExileZone(exileId);
+            if (exileZone != null && exileZone.contains(optionCard.getId())) {
+                return false;  // the adventure half was already used
+            }
+        }
+        return true;
+    }
+
+    /** Find one of a card's spell abilities by id (the inset-half dispatch path). */
+    private static SpellAbility findCastableSpellAbility(Card card, UUID abilityId, Game game) {
+        if (card == null || abilityId == null) return null;
+        for (Ability ability : card.getAbilities(game)) {
+            if (ability instanceof SpellAbility && abilityId.equals(ability.getId())) {
+                return (SpellAbility) ability;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Whether a MODAL spell has at least one mode whose targets can be chosen
+     * right now. The engine's playable list does not check mode targets, which
+     * is how "Cast: Hydroblast ({U}) — modal, modes: 1) Counter target spell if
+     * it's red | 2) destroy target permanent if it's red" reached the action
+     * list with no red object in play and was rejected twice. Non-modal
+     * spells are always legal here, and a probe
+     * failure keeps the entry — never hide a cast the engine might accept.
+     */
+    boolean hasLegalModalMode(SpellAbility spell, Game game) {
+        if (spell == null) return true;
+        Modes modes = spell.getModes();
+        if (modes == null || modes.size() <= 1) return true;
+        try {
+            List<Mode> available = modes.getAvailableModes(spell, game);
+            if (available.isEmpty()) {
+                // No mode left to choose: the cast is in its choose-N completion
+                // path, not "every mode is illegal".
+                return true;
+            }
+            for (Mode mode : available) {
+                if (mode.getTargets() == null
+                        || mode.getTargets().canChoose(getId(), spell, game)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (RuntimeException probeFailure) {
+            return true;
+        }
+    }
+
+    /**
+     * Whether the hand card has a cast entry. A card matches its own id; a
+     * transforming double-faced card also matches its FRONT HALF id, because
+     * the engine's hand-playable list carries the front half's TRANSFORMED_LEFT
+     * SpellAbility (DoubleFacedCard.getInnerAbilities adds the left half's
+     * abilities to Card.getAbilities) while the hand and playCard() use the
+     * main card id (Ral, Monsoon Mage / Tamiyo, Inquisitive Student
+     * never appeared on the menu).
+     *
+     * <p>Modal DFCs are deliberately NOT matched: each face is a separate
+     * spell and {@code playCard(mainCard)} cannot choose one, so their menu
+     * behavior is unchanged here.
+     */
+    private static boolean isCastableFromHand(Set<UUID> castableCardIds, Card card) {
+        if (castableCardIds.contains(card.getId())) {
+            return true;
+        }
+        return card instanceof TransformingDoubleFacedCard
+                && castableCardIds.contains(
+                        ((TransformingDoubleFacedCard) card).getLeftHalfCard().getId());
+    }
+
+    /**
+     * The card's NORMAL (non-alternative) cast ability, matched the same
+     * way {@link #isCastableFromHand} matches the card — by its own id, or by
+     * the FRONT HALF id for a transforming double-faced card.
+     */
+    private static SpellAbility normalCastSpell(Map<UUID, SpellAbility> castSpellById, Card card) {
+        SpellAbility normalCast = castSpellById.get(card.getId());
+        if (normalCast == null && card instanceof TransformingDoubleFacedCard) {
+            normalCast = castSpellById.get(
+                    ((TransformingDoubleFacedCard) card).getLeftHalfCard().getId());
+        }
+        return normalCast;
+    }
+
+    /**
+     * Whether the card's normal cast is genuinely payable with the mana
+     * currently available.
+     *
+     * <p>The engine's playable list cannot answer this: {@code PlayerImpl.canPlay}
+     * returns true as soon as the base cost OR any alternative cost is payable
+     * ({@code canPlayCardByAlternateCost}), which is exactly how Daze {1}{U}
+     * reached the menu with one Island. This probe re-runs the engine's own
+     * base-cost gate on a copy of the spell ability: {@code adjustX} then
+     * {@code ContinuousEffects.costModification} exactly as {@code canPlay}
+     * does, so cost reductions/increases are reflected, and
+     * {@code canPayMinimumManaCost} keeps the engine's phyrexian and
+     * spend-other-mana handling. Anything that throws keeps the entry — never
+     * hide a cast the engine might accept.
+     */
+    private boolean isNormalCostPayable(SpellAbility normalCast, ManaOptions availableMana, Game game) {
+        try {
+            ActivatedAbility copy = normalCast.copy();
+            copy.adjustX(game);
+            game.getContinuousEffects().costModification(copy, game);
+            return canPayMinimumManaCost(copy, availableMana, game);
+        } catch (RuntimeException probeFailure) {
+            return true;
+        }
+    }
+
+    /**
+     * Whether an applicable controller-scoped free-cast effect
+     * (Omniscience, Aluren, a Tamiyo emblem — they register an
+     * {@link AlternativeSourceCosts} on the PLAYER, not on the card) covers
+     * this spell right now.
+     *
+     * <p>Such an effect is not part of the spell's own mana cost, so the
+     * payability probe above cannot see it: without this carve-out a normal
+     * entry would be suppressed while the free cast is the engine's accepted
+     * route. The suppression rule excepts exactly these effects ("no cost-reduction /
+     * free-cast effect applies"), and LLMAltCostChoiceTest's Omniscience case
+     * pins that the normal entry stays next to the free-cast entry.
+     *
+     * <p>A controller-scoped alternative that carries a MANA component (Fist of
+     * Suns' {W}{U}{B}{R}{G}) is a substitution, not a free cast, so it does not
+     * exempt the normal entry. Probe failures keep the entry.
+     */
+    private boolean hasApplicableFreeCastEffect(SpellAbility normalCast, Game game) {
+        try {
+            for (AlternativeSourceCosts alternative : getAlternativeSourceCosts()) {
+                if (!alternative.isAvailable(normalCast, game)) {
+                    continue;
+                }
+                if (hasNoManaComponent(alternative)) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException probeFailure) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether an alternative-cost provider charges no mana at all (a genuine
+     * free cast). Empty cost list = "cast without paying its mana cost".
+     */
+    private static boolean hasNoManaComponent(AlternativeSourceCosts alternative) {
+        Costs<Cost> costs = alternative.getCosts();
+        if (costs == null) {
+            return true;
+        }
+        for (Cost cost : costs) {
+            Cost inner = cost instanceof AlternativeCost ? ((AlternativeCost) cost).getCost() : cost;
+            if (inner instanceof ManaCost) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Whether an activation whose cost taps or sacrifices its own source can
+     * still pay its MANA component from the rest of the board.
+     *
+     * <p>The engine's own playability gate cannot answer this:
+     * {@code PlayerImpl.canPayMinimumManaCost} tests
+     * {@code ActivatedAbilityImpl.getMinimumCostToActivate} (the mana component
+     * only — {@code {T}} / {@code Sacrifice {this}} are excluded) against
+     * {@code getManaAvailable()}, which counts the source's OWN mana ability.
+     * A Demolition Field with one Mountain therefore reads {@code {C}{R}} and
+     * its {@code {2},{T},Sacrifice {this}} activation looks payable even though
+     * the {@code {T}} is already part of the cost.
+     *
+     * <p>The check stays in the plugin: run the same minimum-cost test on a
+     * throwaway playable-calc simulation with the source removed from the
+     * battlefield, so its own mana production cannot be counted. Abilities
+     * with no tap/sacrifice-self cost, no mana component, or a probe failure
+     * keep the engine's verdict (never hide an action the engine offered).
+     */
+    private boolean canPayOwnSourceActivation(ActivatedAbility ability, Permanent source, Game game) {
+        boolean tapsOrSacrificesSource = false;
+        for (Cost cost : ability.getCosts()) {
+            if (cost instanceof TapSourceCost || cost instanceof SacrificeSourceCost) {
+                tapsOrSacrificesSource = true;
+                break;
+            }
+        }
+        if (!tapsOrSacrificesSource) return true;
+        ManaOptions costOptions;
+        try {
+            costOptions = ability.getMinimumCostToActivate(getId(), game);
+        } catch (RuntimeException probeFailure) {
+            return true;
+        }
+        if (costOptions.isEmpty()) return true;  // no mana component
+        try {
+            Game sim = game.createSimulationForPlayableCalc();
+            sim.getBattlefield().removePermanent(source.getId());
+            Player simPlayer = sim.getPlayer(getId());
+            if (simPlayer == null) return true;
+            ManaOptions available = simPlayer.getManaAvailable(sim);
+            for (Mana cost : costOptions) {
+                if (cost.count() == 0 || available.enough(cost)) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (RuntimeException probeFailure) {
+            return true;
+        }
     }
 
     // formatMana removed — mana-tap actions are no longer generated (auto-handled by payMana)
@@ -3492,12 +4786,26 @@ public class LLMPlayer extends ComputerPlayer {
 
     private boolean doCastSpell(ActionEntry a, Game g) {
         Card c = g.getCard(a.cardOrAbilityId);
+        // An inset-half entry (adventure/omen/prepare) carries the SPELL ABILITY
+        // id, not a card id: resolve the card through the entry's sourceId and
+        // cast exactly that half instead of asking chooseAbilityForCast again.
+        boolean insetHalf = false;
+        if (c == null && a.sourceId != null) {
+            c = g.getCard(a.sourceId);
+            insetHalf = c != null;
+        }
         if (c == null) return false;
         pendingAltCost = a.useAltCost;
         pendingManaPlan = a.manaPlan;
         try {
-            boolean result = playCard(c, g, a.noMana, null);
-            return result;
+            if (insetHalf) {
+                SpellAbility half = findCastableSpellAbility(c, a.cardOrAbilityId, g);
+                if (half == null || !half.canActivate(getId(), g).canActivate()) {
+                    return false;
+                }
+                return c.cast(g, g.getState().getZone(c.getId()), half, getId());
+            }
+            return playCard(c, g, a.noMana, null);
         } finally {
             pendingAltCost = false;
             pendingManaPlan = null;
@@ -3551,6 +4859,30 @@ public class LLMPlayer extends ComputerPlayer {
     // ==================================================================
 
     /**
+     * Explicit confirmation before a mana-plan line spends a PERMANENT on a
+     * sacrifice mana ability (a live Thalia was sacrificed for a pip while a
+     * free tap could pay). Contract: never silently
+     * sacrifice — the model owns the board cost. A decline makes playMana return
+     * false, the engine rolls the cast back, and the model gets a fresh
+     * decision with the failure feedback.
+     */
+    private boolean confirmManaPlanSacrifice(ManaPlanPick pick, Ability source, Game game) {
+        String sourceName = "this mana source";
+        if (pick.ability != null) {
+            MageObject src = game.getObject(pick.ability.getSourceId());
+            if (src != null) sourceName = src.getName();
+        }
+        String message = "This payment line requires SACRIFICING a permanent with "
+                + sourceName + " (for " + pick.component + "). Confirm to spend the sacrifice "
+                + "ability, or decline to cancel this payment and choose a different line.";
+        boolean confirmed = chooseUse(Outcome.Sacrifice, message, source, game);
+        addSelfLog(gameTurnStep(game) + ": " + (confirmed ? "Confirmed" : "Declined")
+                + " sacrifice for mana (" + sourceName + ", " + pick.component + ")");
+        return confirmed;
+    }
+
+
+    /**
      * Override ComputerPlayer.playMana to use the LLM's mana plan when available.
      * The mana plan is a list of permanent IDs to tap, in order, for each unpaid mana pip.
      * If the plan is exhausted or null, falls back to ComputerPlayer's heuristic auto-tapper.
@@ -3558,67 +4890,51 @@ public class LLMPlayer extends ComputerPlayer {
     @Override
     public boolean playMana(Ability ability, ManaCost unpaid, String promptText, Game game) {
         if (pendingManaPlan != null && !pendingManaPlan.isEmpty()) {
-            // Try to tap a permanent from the plan for this mana pip.
             // The plan is a SET of lands to tap (the prompt documents it as
-            // "action:3 mana:L1,L3" with no ordering contract), but ManaCostsImpl.pay
-            // asks for pips in cost-string order ({2}{W}{W} asks generic first). A
-            // plan listed in a different order than pip order — e.g.
-            // Island,Fortress,Island,Fortress for {2}{W}{W} — pays the cost as a set
-            // but fails pip-by-pip if consumed blindly. So: scan remaining plan
-            // entries for the first one whose mana can pay THIS pip; only if none can
-            // does the entry fail. (Observed 4× as auto-restore loops in
-            // mirror matches.)
-            UUID permId = null;
-            int permIdx = -1;
-            for (int i = 0; i < pendingManaPlan.size(); i++) {
-                UUID candidateId = pendingManaPlan.get(i);
-                Permanent candidate = game.getPermanent(candidateId);
-                if (candidate == null || !candidate.isControlledBy(getId())) {
-                    continue;
-                }
-                if (canPermanentPayPip(candidate, unpaid, game)) {
-                    permId = candidateId;
-                    permIdx = i;
-                    break;
-                }
-            }
-            if (permId != null) {
-                pendingManaPlan.remove(permIdx);
+            // "action:3 mana:L1,L3" with no ordering contract), but
+            // ManaCostsImpl.pay asks for one source per payment step and
+            // ManaCostsImpl.testPay accepts ANY component of the remaining
+            // cost. Consuming the first entry that can pay "something" is
+            // greedy: for {1}{B} with plan [Underground Sea, Snow-Covered
+            // Island], the dual pays the GENERIC pip and the only black source
+            // is left for {B}. Assign the plan
+            // against the whole remaining unpaid set instead: count eligible
+            // plan entries per unpaid component, pick the component with the
+            // FEWEST eligible entries, then consume an entry that can pay it
+            // (preferring the least flexible entry, so a source that could pay
+            // several pips is saved for the one it alone can pay).
+            ManaPlanPick pick = selectManaPlanEntry(unpaid, game);
+            UUID permId;
+            if (pick != null) {
+                permId = pendingManaPlan.remove(pick.planIndex);
             } else {
-                // No plan entry pays this pip — fall through to the failure/circuit-
-                // breaker path below with the head entry, preserving the original
-                // throw-on-bad-plan behavior.
+                // No plan entry can pay every unpaid component — do NOT tap a
+                // head entry that can only pay some other pip (that would waste
+                // the plan and let the auto-tapper finish a cast the plan could
+                // not honour). Fall straight through to the fail-soft decline.
                 permId = pendingManaPlan.remove(0);
             }
             Permanent perm = game.getPermanent(permId);
-            if (perm != null && perm.isControlledBy(getId())) {
-                // Find the best mana ability on this permanent — the one that produces
-                // the most mana usable toward the unpaid cost. Lands like Eldrazi Temple
-                // have multiple tap abilities ({T}: Add {C} vs {T}: Add {C}{C}); the LLM
-                // specifies the land, but we must pick the ability that produces the most
-                // mana so the cast doesn't fail on higher-cost spells.
-                Map<UUID, ActivatedManaAbilityImpl> manaAbs = getUseableManaAbilities(perm, Zone.BATTLEFIELD, game);
-                ActivatedManaAbilityImpl bestAb = null;
-                int bestManaCount = 0;
-                for (ActivatedManaAbilityImpl manaAb : manaAbs.values()) {
-                    for (Mana netMana : manaAb.getNetMana(game)) {
-                        // Only consider abilities whose mana can contribute to the unpaid cost.
-                        // Use testPay (not includesMana) — includesMana is color-sensitive and
-                        // rejects colored mana for generic pips, causing multi-netMana lands
-                        // (e.g. Ancient Tomb {C}{C}) to be skipped when paying {2}. testPay
-                        // delegates to each cost component (GenericManaCost accepts any color,
-                        // ColoredManaCost checks exact color), matching ComputerPlayer's
-                        // playManaHandling pattern (ComputerPlayer.java:445).
-                        if (unpaid.testPay(netMana)) {
-                            int count = netMana.count();
-                            if (count > bestManaCount) {
-                                bestManaCount = count;
-                                bestAb = manaAb;
-                            }
-                        }
-                    }
+            if (pick != null && perm != null && perm.isControlledBy(getId())) {
+                // Never silently sacrifice a creature for a pip: a sacrifice
+                // ability can only be the cheapest way to complete THIS payment
+                // (selectManaPlanEntry minimises the total cost class, so any
+                // all-free assignment would have won), which makes the board cost
+                // a real strategic decision the model must own.
+                if (pick.sacrificesAPermanent() && !confirmManaPlanSacrifice(pick, ability, game)) {
+                    pendingManaPlan.clear();
+                    lastManaFailPermId = null;
+                    lastManaFailSignature = null;
+                    manaFailCount = 0;
+                    addSelfLog(gameTurnStep(game) + ": Mana plan declined — the payment needs a"
+                            + " sacrifice and the model did not confirm it (" + unpaid + ")");
+                    return false;
                 }
-                if (bestAb != null && activateAbility(bestAb, game)) {
+                // The assignment already picked the cheapest ABILITY on this
+                // permanent for the component (a free tap over a sacrifice);
+                // never re-scan by mana count alone, which would let the
+                // sacrifice ability win again.
+                if (pick.ability != null && activateAbility(pick.ability, game)) {
                     // Success — reset the circuit breaker
                     lastManaFailPermId = null;
                     lastManaFailSignature = null;
@@ -3684,26 +5000,504 @@ public class LLMPlayer extends ComputerPlayer {
             lastManaFailSignature = unpaidSig;
             return false;
         }
-        // No mana plan — use heuristic auto-tapper
+        // No LLM mana plan — the inherited heuristic tapper chooses the source.
+        // It orders producers by cost-fit only and knows nothing about a source
+        // that pays life, so at 1 life it tapped Ancient Tomb and the seat died
+        // to the damage effect. The life-safe pre-pass below takes the
+        // pip itself whenever a lethal source could pay it, and returns null
+        // (heuristic unchanged) when the heuristic cannot kill the seat.
+        Boolean safePayment = playManaWithoutPlan(unpaid, game);
+        if (safePayment != null) return safePayment;
         return super.playMana(ability, unpaid, promptText, game);
     }
 
+    // ==================================================================
+    //  NO-PLAN AUTO-TAP LIFE SAFETY
+    // ==================================================================
+
+    /** Sentinel: the ability drains life by an amount the plugin cannot read. */
+    private static final int UNKNOWN_LIFE_COST = Integer.MAX_VALUE;
+
+    /** "pay 2 life" / "deals 2 damage to you" / "you lose 2 life" → 2. */
+    private static final Pattern LIFE_DRAIN_AMOUNT = Pattern.compile("(\\d+)\\s*(?:damage|life)");
+
     /**
-     * Whether a permanent has a usable mana ability whose net mana can contribute
-     * to the given unpaid cost pip. Mirrors the testPay-based selection in
-     * {@link #playMana(Ability, ManaCost, String, Game)} — testPay, not includesMana,
-     * so generic pips accept any color.
+     * Life-safety net for the NO-PLAN auto-tap.
+     *
+     * <p>Two core shapes make a mana source cost the seat life, and neither is
+     * gated by the engine in a way that protects a low-life seat: a
+     * {@code PayLifeCost} on the ability (Treasonous Ogre: "Pay 3 life: Add
+     * {R}") — {@code canPay} refuses amounts ABOVE the current life but allows
+     * paying down to exactly 0 — and a controller-drain EFFECT (Ancient Tomb and
+     * every pain land: "{T}: Add {C}{C}. Ancient Tomb deals 2 damage to you"),
+     * which has no gate at all. The LLM's mana plan is the normal defence, but
+     * when no plan reaches {@code playMana} the heuristic tapper is the only
+     * thing between the seat and its own Ancient Tomb.
+     *
+     * @return {@code null} when no usable source that can pay an unpaid pip
+     *         would cost the seat its life — the inherited heuristic then runs
+     *         unchanged. Otherwise the payment result for this pip: {@code true}
+     *         after tapping the cheapest non-lethal source (free sources first),
+     *         or {@code false} when every source that can pay would kill the
+     *         seat, which declines the cast instead of auto-killing it.
      */
-    private boolean canPermanentPayPip(Permanent perm, ManaCost unpaid, Game game) {
-        Map<UUID, ActivatedManaAbilityImpl> manaAbs = getUseableManaAbilities(perm, Zone.BATTLEFIELD, game);
-        for (ActivatedManaAbilityImpl manaAb : manaAbs.values()) {
-            for (Mana netMana : manaAb.getNetMana(game)) {
-                if (unpaid.testPay(netMana)) {
-                    return true;
+    private Boolean playManaWithoutPlan(ManaCost unpaid, Game game) {
+        int life = getLife();
+        if (unpaid == null || life <= 0) {
+            return null;
+        }
+        List<ManaCost> components = unpaidComponents(unpaid);
+        List<ActivatedManaAbilityImpl> sources = usableManaSources(game);
+        if (sources.isEmpty()) {
+            return null;
+        }
+
+        // Classify every source that can pay something toward the remaining cost.
+        List<ActivatedManaAbilityImpl> payable = new ArrayList<>();
+        List<Integer> lifeCosts = new ArrayList<>();
+        boolean lethalSourceCanPay = false;
+        for (ActivatedManaAbilityImpl source : sources) {
+            if (!canPayAnyComponent(source, components, game)) {
+                continue;
+            }
+            int lifeCost = manaAbilityLifeCost(source, game);
+            payable.add(source);
+            lifeCosts.add(lifeCost);
+            if (lifeCost >= life) {
+                lethalSourceCanPay = true;
+            }
+        }
+        if (!lethalSourceCanPay) {
+            return null;  // the heuristic cannot kill the seat here — leave it alone
+        }
+
+        // Pay the most constrained unpaid component from a source that leaves the
+        // seat alive (free sources before life-payment ones).
+        ManaCost chosenComponent = null;
+        List<Integer> eligible = null;
+        for (ManaCost component : components) {
+            List<Integer> candidates = new ArrayList<>();
+            for (int i = 0; i < payable.size(); i++) {
+                if (lifeCosts.get(i) >= life) {
+                    continue;  // activating this source would cost the seat the game
+                }
+                if (payableManaFor(payable.get(i), component, game) != null) {
+                    candidates.add(i);
+                }
+            }
+            if (!candidates.isEmpty() && (eligible == null || candidates.size() < eligible.size())) {
+                chosenComponent = component;
+                eligible = candidates;
+            }
+        }
+        if (eligible == null) {
+            addSelfLog(gameTurnStep(game) + ": Auto-tap declined — every mana source that can pay "
+                    + unpaid + " costs life the seat cannot spare at " + life + " life; action declined");
+            if (config != null && config.isVerboseLogging()) {
+                logger.info("LLM no-plan auto-tap declined: only lethal life-payment sources can pay "
+                        + unpaid + " at " + life + " life");
+            }
+            return Boolean.FALSE;
+        }
+
+        final ManaCost component = chosenComponent;
+        List<Integer> order = new ArrayList<>(eligible);
+        order.sort((a, b) -> {
+            int cmp = Integer.compare(lifeCosts.get(a), lifeCosts.get(b));
+            if (cmp != 0) return cmp;
+            cmp = Integer.compare(payableManaFor(payable.get(b), component, game).count(),
+                    payableManaFor(payable.get(a), component, game).count());
+            if (cmp != 0) return cmp;
+            return payable.get(a).getId().compareTo(payable.get(b).getId());
+        });
+        for (int index : order) {
+            ActivatedManaAbilityImpl source = payable.get(index);
+            if (activateAbility(source, game)) {
+                if (config != null && config.isVerboseLogging()) {
+                    logger.info("LLM no-plan auto-tap avoided a lethal source: tapped "
+                            + manaSourceName(source, game) + " for " + component
+                            + " (life " + life + ", life cost " + lifeCosts.get(index) + ")");
+                }
+                return Boolean.TRUE;
+            }
+        }
+        // Every non-lethal source refused to activate: decline rather than let the
+        // heuristic fall through to a source that would kill the seat.
+        return Boolean.FALSE;
+    }
+
+    /** Unpaid pips as individual components (same decomposition as the plan path). */
+    private static List<ManaCost> unpaidComponents(ManaCost unpaid) {
+        List<ManaCost> components = new ArrayList<>();
+        if (unpaid instanceof ManaCosts) {
+            for (ManaCost component : (ManaCosts<?>) unpaid) {
+                if (component != null && component.getMana().count() > 0) {
+                    components.add(component);
                 }
             }
         }
+        if (components.isEmpty()) {
+            components.add(unpaid);
+        }
+        return components;
+    }
+
+    /** Every mana ability the seat can activate right now, one entry per ability. */
+    private List<ActivatedManaAbilityImpl> usableManaSources(Game game) {
+        List<ActivatedManaAbilityImpl> result = new ArrayList<>();
+        Set<UUID> seen = new HashSet<>();
+        List<MageObject> producers = new ArrayList<>(getAvailableManaProducers(game));
+        producers.addAll(getAvailableManaProducersWithCost(game));
+        for (MageObject producer : producers) {
+            if (producer instanceof Permanent && !((Permanent) producer).isControlledBy(getId())) {
+                continue;  // another player's source: not this seat's life payment
+            }
+            Zone zone = producer instanceof Permanent ? Zone.BATTLEFIELD : Zone.HAND;
+            for (ActivatedManaAbilityImpl manaAbility
+                    : getUseableManaAbilities(producer, zone, game).values()) {
+                if (seen.add(manaAbility.getId())) {
+                    result.add(manaAbility);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static boolean canPayAnyComponent(ActivatedManaAbilityImpl source,
+                                              List<ManaCost> components, Game game) {
+        for (ManaCost component : components) {
+            if (payableManaFor(source, component, game) != null) {
+                return true;
+            }
+        }
         return false;
+    }
+
+    /**
+     * The net mana this ability can produce that pays {@code component}, or null
+     * when it cannot pay it — or when producing that mana needs a choice (an
+     * any-colour pip or a conditional amount) that would turn a mana tap into a
+     * prompt. Those sources are never life-payment sources in practice, so
+     * skipping them costs the safety pass nothing.
+     */
+    private static Mana payableManaFor(ActivatedManaAbilityImpl source, ManaCost component,
+                                       Game game) {
+        Mana best = null;
+        int bestCount = 0;
+        for (Mana netMana : source.getNetMana(game)) {
+            if (netMana instanceof ConditionalMana || netMana.getAny() > 0) {
+                continue;
+            }
+            if (!component.testPay(netMana)) {
+                continue;
+            }
+            if (best == null || netMana.count() > bestCount) {
+                best = netMana;
+                bestCount = netMana.count();
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Life the seat pays to activate this mana ability, as a fixed number, or
+     * {@link #UNKNOWN_LIFE_COST} when the drain is dynamic and cannot be read
+     * from the ability (the caller then treats the source as lethal).
+     *
+     * <p>Reads the rendered text of the cost/effect rather than card internals:
+     * {@code PayLifeCost}'s amount and {@code DamageControllerEffect}'s amount
+     * are private/protected fields with no getters, and the plugin owns no core
+     * change. Both render a fixed number for the shapes that matter ("pay N
+     * life", "deals N damage to you", "you lose N life"); a dynamic amount
+     * renders without digits and is reported as unknown.
+     */
+    private static int manaAbilityLifeCost(ActivatedManaAbilityImpl source, Game game) {
+        int total = 0;
+        for (Cost cost : source.getCosts()) {
+            if (!(cost instanceof PayLifeCost)) {
+                continue;
+            }
+            int amount = fixedLifeAmount(cost.getText());
+            if (amount < 0) {
+                return UNKNOWN_LIFE_COST;
+            }
+            total += amount;
+        }
+        for (Object effect : source.getEffects()) {
+            if (!(effect instanceof DamageControllerEffect)
+                    && !(effect instanceof LoseLifeSourceControllerEffect)) {
+                continue;
+            }
+            int amount = fixedLifeAmount(((Effect) effect).getText(null));
+            if (amount < 0) {
+                return UNKNOWN_LIFE_COST;
+            }
+            total += amount;
+        }
+        return total;
+    }
+
+    private static int fixedLifeAmount(String text) {
+        if (text == null) {
+            return -1;
+        }
+        Matcher matcher = LIFE_DRAIN_AMOUNT.matcher(text.toLowerCase(Locale.ROOT));
+        return matcher.find() ? Integer.parseInt(matcher.group(1)) : -1;
+    }
+
+    private String manaSourceName(ActivatedManaAbilityImpl source, Game game) {
+        MageObject object = game.getObject(source.getSourceId());
+        return object != null ? object.getName() : "<unknown source>";
+    }
+
+    /**
+     * Cost classes for a mana ability, cheapest first. A sacrifice ability is a
+     * real board cost and must never be treated as interchangeable with a free
+     * tap: Lazotep Quarry's "{T}, Sacrifice a creature: Add one mana of any color"
+     * was used for {W} while its own free "{T}: Add {C}" was available for the
+     * generic pip, so a live Thalia, Guardian of Thraben was sacrificed for
+     * mana the seat did not need to spend).
+     */
+    public static final int MANA_ABILITY_COST_FREE = 0;
+    public static final int MANA_ABILITY_COST_LIFE = 1;
+    public static final int MANA_ABILITY_COST_SACRIFICE_PERMANENT = 2;
+    public static final int MANA_ABILITY_COST_SACRIFICE_SELF = 3;
+
+    /**
+     * Result of the mana-plan assignment: which remaining plan entry to tap, for
+     * which unpaid component, through which ability, and what that ability costs.
+     * The ability is part of the pick: one permanent can have both a free tap
+     * ability and a sacrifice ability, and only the ability's cost separates
+     * them.
+     */
+    private static final class ManaPlanPick {
+        final int planIndex;
+        final ManaCost component;
+        final ActivatedManaAbilityImpl ability;
+        final int costClass;
+
+        ManaPlanPick(int planIndex, ManaCost component,
+                     ActivatedManaAbilityImpl ability, int costClass) {
+            this.planIndex = planIndex;
+            this.component = component;
+            this.ability = ability;
+            this.costClass = costClass;
+        }
+
+        boolean sacrificesAPermanent() {
+            return costClass >= MANA_ABILITY_COST_SACRIFICE_PERMANENT;
+        }
+    }
+
+    /**
+     * Cost class of one mana ability: free tap &lt; tap + life &lt; tap + sacrifice
+     * another permanent &lt; sacrifice this permanent. Read from the ability's own
+     * costs (TapSourceCost is free), never guessed from the card name.
+     */
+    public static int manaAbilityCostClass(Ability ability) {
+        if (ability == null || ability.getCosts() == null) return MANA_ABILITY_COST_FREE;
+        int costClass = MANA_ABILITY_COST_FREE;
+        for (Cost cost : ability.getCosts()) {
+            if (cost instanceof SacrificeSourceCost) {
+                return MANA_ABILITY_COST_SACRIFICE_SELF;
+            }
+            if (cost instanceof SacrificeCost) {
+                costClass = Math.max(costClass, MANA_ABILITY_COST_SACRIFICE_PERMANENT);
+            } else if (cost instanceof PayLifeCost) {
+                costClass = Math.max(costClass, MANA_ABILITY_COST_LIFE);
+            }
+        }
+        return costClass;
+    }
+
+    /** Cheapest ability of one permanent that can pay one unpaid component. */
+    private static final class ManaAbilityChoice {
+        final ActivatedManaAbilityImpl ability;
+        final int costClass;
+
+        ManaAbilityChoice(ActivatedManaAbilityImpl ability, int costClass) {
+            this.ability = ability;
+            this.costClass = costClass;
+        }
+    }
+
+    /**
+     * Cheapest usable ability of {@code perm} whose net mana pays {@code component}.
+     * Within one cost class the ability producing the most mana wins (older
+     * behaviour: a land's "{T}: Add {C}{C}" beats its "{T}: Add {C}").
+     */
+    private ManaAbilityChoice bestManaAbilityFor(Permanent perm, ManaCost component, Game game) {
+        ActivatedManaAbilityImpl best = null;
+        int bestClass = Integer.MAX_VALUE;
+        int bestCount = -1;
+        for (ActivatedManaAbilityImpl manaAb : getUseableManaAbilities(perm, Zone.BATTLEFIELD, game).values()) {
+            int pays = -1;
+            for (Mana netMana : manaAb.getNetMana(game)) {
+                if (component.testPay(netMana) && netMana.count() > pays) {
+                    pays = netMana.count();
+                }
+            }
+            if (pays < 0) continue;
+            int costClass = manaAbilityCostClass(manaAb);
+            if (costClass < bestClass || (costClass == bestClass && pays > bestCount)) {
+                bestClass = costClass;
+                bestCount = pays;
+                best = manaAb;
+            }
+        }
+        return best == null ? null : new ManaAbilityChoice(best, bestClass);
+    }
+
+    /**
+     * Cost-aware assignment of the remaining mana plan to the remaining unpaid
+     * components.
+     *
+     * <p>Every pair is (plan entry, ability) with a cost class, and the chosen
+     * assignment MINIMISES the total cost class: all-free beats free+life beats
+     * any assignment that sacrifices a permanent. Coverage is maximised first
+     * (with a plan shorter than the unpaid set the auto-tapper finishes the
+     * payment), then cost is minimised. Within one cost class the existing
+     * tie-break still applies: the most constrained component is served first
+     * and the least flexible entry is preferred, so a dual land is not spent on
+     * a pip another source could have covered.
+     *
+     * <p>This is what makes "Plateau + Lazotep Quarry, cast {1}{W}" assign
+     * Plateau to {W} and the Quarry's FREE {T}: Add {C} to {1} instead of
+     * spending the Quarry's sacrifice ability on {W}.
+     *
+     * @return the pick, or null when no plan entry can pay any unpaid component
+     *         (the plan cannot honour the cost — caller declines).
+     */
+    private ManaPlanPick selectManaPlanEntry(ManaCost unpaid, Game game) {
+        List<ManaCost> components = unpaidComponents(unpaid);
+        int n = components.size();
+        int planSize = pendingManaPlan.size();
+        List<Permanent> candidates = new ArrayList<>(planSize);
+        for (UUID id : pendingManaPlan) {
+            Permanent candidate = game.getPermanent(id);
+            candidates.add(candidate != null && candidate.isControlledBy(getId()) ? candidate : null);
+        }
+        ActivatedManaAbilityImpl[][] bestAbility = new ActivatedManaAbilityImpl[n][planSize];
+        int[][] costClass = new int[n][planSize];
+        int[] eligibleCount = new int[n];
+        for (int j = 0; j < n; j++) {
+            for (int i = 0; i < planSize; i++) {
+                costClass[j][i] = Integer.MAX_VALUE;
+                Permanent candidate = candidates.get(i);
+                if (candidate == null) continue;
+                ManaAbilityChoice choice = bestManaAbilityFor(candidate, components.get(j), game);
+                if (choice != null) {
+                    bestAbility[j][i] = choice.ability;
+                    costClass[j][i] = choice.costClass;
+                    eligibleCount[j]++;
+                }
+            }
+            if (eligibleCount[j] == 0) {
+                return null;  // this component cannot be paid by the remaining plan
+            }
+        }
+
+        // Visit the most constrained components first: the first complete
+        // assignment is then already sensible, which matters because the search
+        // is node-capped.
+        Integer[] visitOrder = new Integer[n];
+        for (int j = 0; j < n; j++) visitOrder[j] = j;
+        Arrays.sort(visitOrder, (a, b) -> {
+            if (eligibleCount[a] != eligibleCount[b]) return Integer.compare(eligibleCount[a], eligibleCount[b]);
+            return Integer.compare(a, b);
+        });
+        int[] order = new int[n];
+        for (int j = 0; j < n; j++) order[j] = visitOrder[j];
+
+        ManaAssignment search = new ManaAssignment(costClass, order);
+        search.run();
+        if (search.bestCovered <= 0) return null;
+
+        int chosenComponent = -1;
+        for (int j = 0; j < n; j++) {
+            int entry = search.bestAssignment[j];
+            if (entry < 0) continue;
+            if (chosenComponent < 0
+                    || eligibleCount[j] < eligibleCount[chosenComponent]
+                    || (eligibleCount[j] == eligibleCount[chosenComponent]
+                        && costClass[j][entry] < costClass[chosenComponent][search.bestAssignment[chosenComponent]])
+                    || (eligibleCount[j] == eligibleCount[chosenComponent]
+                        && costClass[j][entry] == costClass[chosenComponent][search.bestAssignment[chosenComponent]]
+                        && entry < search.bestAssignment[chosenComponent])) {
+                chosenComponent = j;
+            }
+        }
+        int chosenEntry = search.bestAssignment[chosenComponent];
+        return new ManaPlanPick(chosenEntry, components.get(chosenComponent),
+                bestAbility[chosenComponent][chosenEntry], costClass[chosenComponent][chosenEntry]);
+    }
+
+    /**
+     * Exhaustive (node-capped) search for the best partial assignment of
+     * components to distinct plan entries: maximise covered components, then
+     * minimise the total cost class. A component may be left unassigned (the
+     * plan does not have to cover every pip); the first optimum found wins on
+     * ties, and visiting entries before skipping keeps the result deterministic.
+     */
+    private static final class ManaAssignment {
+        private static final int NODE_LIMIT = 200_000;
+        private final int[][] costClass;
+        private final int[] order;
+        private final boolean[] used;
+        final int[] assignment;
+        final int[] bestAssignment;
+        int bestCovered = -1;
+        int bestCost = Integer.MAX_VALUE;
+        private int nodes = 0;
+
+        ManaAssignment(int[][] costClass, int[] order) {
+            this.costClass = costClass;
+            this.order = order;
+            this.used = new boolean[costClass.length == 0 ? 0 : costClass[0].length];
+            this.assignment = new int[costClass.length];
+            this.bestAssignment = new int[costClass.length];
+            Arrays.fill(assignment, -1);
+            Arrays.fill(bestAssignment, -1);
+        }
+
+        void run() {
+            assign(0, 0, 0);
+        }
+
+        private void assign(int depth, int covered, int cost) {
+            if (depth == order.length) {
+                if (covered > bestCovered || (covered == bestCovered && cost < bestCost)) {
+                    bestCovered = covered;
+                    bestCost = cost;
+                    System.arraycopy(assignment, 0, bestAssignment, 0, assignment.length);
+                }
+                return;
+            }
+            if (++nodes > NODE_LIMIT) return;
+            if (covered + (order.length - depth) < bestCovered) return;  // cannot catch up
+            int component = order[depth];
+            for (int entry = 0; entry < used.length; entry++) {
+                int classCost = costClass[component][entry];
+                if (classCost == Integer.MAX_VALUE || used[entry]) continue;
+                if (covered + 1 == bestCovered && cost + classCost >= bestCost) continue;
+                used[entry] = true;
+                assignment[component] = entry;
+                assign(depth + 1, covered + 1, cost + classCost);
+                used[entry] = false;
+                assignment[component] = -1;
+            }
+            assign(depth + 1, covered, cost);  // leave this component to the auto-tapper
+        }
+    }
+
+    /**
+     * Whether a permanent has a usable mana ability whose net mana can pay the
+     * given unpaid COMPONENT (one pip). testPay, not includesMana, so generic
+     * pips accept any color; colored pips require the exact color (or a hybrid
+     * alternative).
+     */
+    private boolean canPermanentPayComponent(Permanent perm, ManaCost component, Game game) {
+        return bestManaAbilityFor(perm, component, game) != null;
     }
 
     // ==================================================================
@@ -3767,22 +5561,62 @@ public class LLMPlayer extends ComputerPlayer {
                 prompt.append("  ").append(LLMGameSerializer.formatCardForChoiceOnce(game, getId(), card)).append("\n");
             }
 
+            // Storm-copy retarget wording: nine identical
+            // "Change this 1 of 1 target: X?" prompts in one turn made the model
+            // re-debate the same yes/no, and the bare question never said what
+            // YES and NO each do. State the semantics explicitly. The engine
+            // callback is one yes/no per copy with no batch API, so "apply to
+            // all copies" is NOT available here — say so instead of inventing a
+            // second answer channel. The engine's truth value is CHANGE:
+            // StackObjectImpl only enters the replacement block when chooseUse
+            // returns true, and false leaves the original target alone.
+            boolean stormCopyRetarget = message.startsWith("Change this ")
+                    && message.toLowerCase(Locale.ROOT).contains("target");
+            if (stormCopyRetarget) {
+                prompt.append("\nSEMANTICS: YES = change the target and choose a NEW one for this copy; NO = keep the CURRENT target.\n");
+                prompt.append("Each copy of the spell asks separately — this prompt cannot apply one answer to all copies.\n");
+            }
+
+            // Custom option labels (Domri "Red"/"Green", Forsaken Crossroads
+            // "Untap"/"Scry 1") are printed as the YES/NO option text. Answering
+            // the DISPLAYED label is a legitimate reading of the prompt, so the
+            // decision validator must accept those two words as well as yes/no —
+            // otherwise the answer burns both nudges and the seat forfeits on
+            // llm_format_forfeit (latent, high severity). Prose still gets the
+            // strict correction/forfeit path: the validator accepts nothing else.
+            java.util.function.Predicate<String> validator = YES_NO_VALIDATOR;
             if (trueText != null && falseText != null) {
                 prompt.append("\nOptions:\n");
                 prompt.append("  YES: ").append(trueText).append("\n");
                 prompt.append("  NO: ").append(falseText).append("\n");
+                validator = new LabeledYesNoValidator(trueText, falseText);
             } else {
                 prompt.append("\nReply YES to accept, or NO to decline.\n");
             }
-            prompt.append("\nReply with ONLY the word 'yes' or the word 'no' — nothing else.");
+            prompt.append("\nReply with ONLY ");
+            if (trueText != null && falseText != null) {
+                prompt.append("the word 'yes' or the word 'no', or the matching displayed option label ('")
+                        .append(trueText).append("' = yes, '").append(falseText)
+                        .append("' = no) — nothing else.");
+            } else {
+                prompt.append("the word 'yes' or the word 'no' — nothing else.");
+            }
 
             if (config.isVerboseLogging())
                 logger.info("=== LLM YES/NO ===\n" + prompt + "\n=== END ===");
 
+            if (isPreGameChoice(game)) {
+                // Ordering guarantee for the pre-game companion question: it runs
+                // inside GameImpl.init(), where an earlier seat's terminal failure has
+                // already ended the game and closed every seat's transcript. Re-open
+                // this seat's writer for the game before the call, so the question is
+                // answered instead of forfeiting on a transcript error.
+                client.ensureTranscript(game.getId().toString(), getName());
+            }
             providerCallStarted = true;
             resp = chatAndRecord(game, prompt.toString(),
                     "YN: " + message.substring(0, Math.min(message.length(), 80)),
-                    "yesno", YES_NO_VALIDATOR, false, YES_NO_FORMAT_NUDGES);
+                    "yesno", validator, false, YES_NO_FORMAT_NUDGES);
         } catch (RuntimeException e) {
             // A prompt-assembly throw is not a provider failure the retry ladder
             // could own — pre-game it forfeits, mid-game it still propagates.
@@ -3790,24 +5624,23 @@ public class LLMPlayer extends ComputerPlayer {
                 failPreGamePromptAssembly(game, e, "pre-game yes/no prompt assembly");
                 return false;
             }
-            // Pre-game companion question (GameImpl.init): outside the game's
-            // error/auto-restore handling, so a terminal provider failure would
-            // escape GameImpl.start → GameController.endGameWithError →
-            // endWithTechnicalWinner, which awards a winner by life/time/random
-            // (the same hole the pre-game TARGET funnels no longer have). A
-            // yes/no choice has no legal "pass", so the seat forfeits; false is
-            // the benign "declined" value — the game is already over by then.
+            // A yes/no choice has no legal "pass", so an exhausted ladder
+            // forfeits the seat — pre-game (GameImpl.init) and mid-game alike.
+            // Pre-game the throw used to escape GameImpl.start →
+            // GameController.endGameWithError → endWithTechnicalWinner (a winner
+            // by life/time/random); mid-game it escaped into
+            // GameImpl.playPriority's auto-restore. Both are replaced by the
+            // engine's own concede unwind (LLM_FAILURE, opponent wins, normal
+            // loss save); false is the benign "declined" value.
             //
             // Everything else rethrows. In particular the parser's
             // "LLM yes/no: unrecognized response" RuntimeException is thrown
             // AFTER this call, outside this try — a parser crash, never a
             // terminal provider failure, and it cannot be swallowed here.
-            // Mid-game failures also keep propagating: the play-on contract
-            // leaves them to endWithTechnicalWinner.
-            if (!isPreGameChoice(game) || !thrownAfterFullLadder(e)) {
+            if (!forfeitIfLadderExhausted(game, e, (isPreGameChoice(game)
+                    ? "pre-game yes/no: " : "yes/no decision: ") + message)) {
                 throw e;
             }
-            concedeOnTerminalFailure(game, e, "pre-game yes/no: " + message);
             return false;
         }
 
@@ -3821,15 +5654,17 @@ public class LLMPlayer extends ComputerPlayer {
         // (passesValidation), so trailing reasoning must not influence the
         // yes/no interpretation (e.g. reasoning containing "not" or "pass"
         // must not flip the decision).
-        String decision = firstLineOf(resp.answer).toLowerCase();
-        // Narrow exact-match parse — the prompt promises 'yes' or 'no' and nothing
-        // else, and the validator now reinforces that two-word contract with
-        // YES_NO_FORMAT_NUDGES explicit corrections before this point is reached.
+        // When the prompt printed custom option labels, the answer may be one of
+        // them ("Heads" / "Tails", "Red" / "Green", "Untap" / "Scry 1"): map it to
+        // the matching boolean with the same normalisation the validator used.
+        // Narrow exact-match parse — the prompt promises 'yes'/'no' (plus the
+        // displayed labels when present) and nothing else, and the validator
+        // reinforces that contract with YES_NO_FORMAT_NUDGES corrections before
+        // this point is reached.
+        Boolean parsed = parseYesNoAnswer(firstLineOf(resp.answer), trueText, falseText);
         boolean answer;
-        if (decision.equals("yes")) {
-            answer = true;
-        } else if (decision.equals("no")) {
-            answer = false;
+        if (parsed != null) {
+            answer = parsed;
         } else {
             // Still prose after the bounded corrections: FORFEIT this seat. This used to
             // throw, the throw escaped the game thread, and
@@ -3949,16 +5784,252 @@ public class LLMPlayer extends ComputerPlayer {
         }
 
         Set<String> allChoices = choice.getChoices();
+        // KEY-CHOICE dialogs (empty value choices, non-empty keyChoices) used to
+        // fall through to the ComputerPlayer fallback below, whose
+        // ChoiceImpl.setRandomChoice picks a RANDOM key. That is how the seat
+        // "chose" Tentacle / Calamari / Jem'Hadar for Cavern of Souls and
+        // Secluded Courtyard with no prompt (ChoiceCreatureType fills
+        // keyChoices only). Route them to the LLM instead, matching
+        // HumanPlayer.choose: onChooseStart before rendering (it decorates the
+        // values with "(me)/(opponent)" and fills sortData), the canonical
+        // result through setChoiceByKey, onChooseEnd after selection.
+        if ((allChoices == null || allChoices.isEmpty())
+                && choice.getKeyChoices() != null && !choice.getKeyChoices().isEmpty()) {
+            return chooseKeyChoice(choice, game);
+        }
         if (allChoices == null || allChoices.isEmpty()) return super.choose(outcome, choice, game);
 
         int size = allChoices.size();
-        if (size <= 100) {
-            // Small enough to enumerate
-            return chooseSmallSet(outcome, choice, game);
-        } else {
-            // Huge set (e.g., all card names) — free-text with validation
-            return chooseLargeSet(outcome, choice, game);
+        // The cleanup-discard / named-choice family has no legal "pass".
+        // An exhausted empty-answer ladder must forfeit the seat here instead of
+        // throwing into GameImpl.playPriority's auto-restore (or, from cleanup,
+        // GameController.endGameWithError's technical winner). A local parse bug
+        // (e.g. an out-of-range index) is not ladder exhaustion and still throws.
+        try {
+            if (size <= 100) {
+                // Small enough to enumerate
+                return chooseSmallSet(outcome, choice, game);
+            } else {
+                // Huge set (e.g., all card names) — free-text with validation
+                return chooseLargeSet(outcome, choice, game);
+            }
+        } catch (RuntimeException e) {
+            if (forfeitIfLadderExhausted(game, e, "choice selection: " + choice.getMessage())) {
+                return false;
+            }
+            throw e;
         }
+    }
+
+    /**
+     * Answer a key-choice dialog (empty value choices, non-empty keyChoices) by
+     * asking the LLM. The caller has already verified that shape. Mirrors
+     * {@code HumanPlayer.choose}: {@code onChooseStart} runs before the prompt
+     * is rendered (dialogs use it to decorate the values and fill
+     * {@code sortData}) and {@code onChooseEnd} runs after the selection; the
+     * result is stored through {@code setChoiceByKey} — a key dialog's
+     * canonical result IS its key, and setChoice() would find nothing in the
+     * empty value set.
+     *
+     * <p>Creature types are too many to enumerate (~300): show a bounded,
+     * relevance-sorted suggestion list and accept any legal type by exact
+     * name. Every other key dialog is small and stays numbered.
+     *
+     * @return true when a key was selected (the engine reads getChoiceKey()).
+     */
+    private boolean chooseKeyChoice(Choice choice, Game game) {
+        choice.onChooseStart(game, getId());
+        boolean chosen = (choice instanceof ChoiceCreatureType)
+                ? chooseCreatureTypeByExactName(choice, game)
+                : chooseNumberedKeyChoice(choice, game);
+        choice.onChooseEnd(game, getId(), chosen ? choice.getChoiceKey() : null);
+        return chosen;
+    }
+
+    /** Bound on the creature-type suggestion list; suggestions are aids, never a filter. */
+    public static final int CREATURE_TYPE_SUGGESTION_LIMIT = 20;
+
+    /**
+     * Creature-type key dialog (Cavern of Souls, Secluded Courtyard, ...):
+     * bounded relevance-sorted suggestions from the dialog's own post-
+     * onChooseStart sortData + annotations, exact-name entry for ANY legal type.
+     * No random and no type heuristic: an
+     * unparsable or unknown answer takes chatAndRecord's bounded correction
+     * rounds and then throws so the established terminal policy handles it.
+     */
+    private boolean chooseCreatureTypeByExactName(Choice choice, Game game) {
+        List<String> suggestedKeys = suggestedCreatureTypeKeys(choice);
+        StringBuilder prompt = new StringBuilder();
+        prompt.append("=== CHOOSE CREATURE TYPE ===\n");
+        if (choice.getSubMessage() != null && !choice.getSubMessage().isEmpty()) {
+            prompt.append("Source: ").append(promptSafeName(choice.getSubMessage())).append("\n");
+        }
+        if (choice.getMessage() != null && !choice.getMessage().isEmpty()) {
+            prompt.append("Reason: ").append(choice.getMessage()).append("\n");
+        }
+        prompt.append("\n");
+        if (suggestedKeys.isEmpty()) {
+            prompt.append("No relevant creature types are visible to you right now.\n");
+        } else {
+            prompt.append("Suggested from cards visible to you (presentation aids, not restrictions):\n");
+            for (int i = 0; i < suggestedKeys.size(); i++) {
+                prompt.append(i + 1).append(". ")
+                        .append(choice.getKeyChoices().get(suggestedKeys.get(i))).append("\n");
+            }
+            prompt.append("\n");
+        }
+        prompt.append("You may choose any legal creature type, including one not listed.\n");
+        prompt.append("Reply with ONLY its exact name, for example: Eldrazi\n");
+        prompt.append("Do NOT answer with a number, an explanation, or a type not printed in Magic.");
+
+        if (config.isVerboseLogging())
+            logger.info("=== LLM CREATURE TYPE ===\n" + prompt + "\n=== END ===");
+
+        String sourceLabel = choice.getSubMessage() == null || choice.getSubMessage().isEmpty()
+                ? "creature type" : choice.getSubMessage();
+        LLMResponse resp = chatAndRecord(game, prompt.toString(),
+                "Creature type: " + sourceLabel, "choice",
+                answer -> resolveCreatureTypeKey(choice, answer) != null);
+
+        String key = resolveCreatureTypeKey(choice, resp.answer);
+        if (key == null) {
+            throw new RuntimeException("LLM creature type: answer '" + resp.answer
+                    + "' is not a legal creature type (valid keys: "
+                    + choice.getKeyChoices().size() + ", suggestions: " + suggestedKeys
+                    + ") for: " + choice.getMessage());
+        }
+        choice.setChoiceByKey(key, false);
+        addSelfLog(gameTurnStep(game) + ": Chose creature type '" + key + "' for "
+                + choice.getMessage());
+        if (config.isVerboseLogging())
+            logger.info("LLM creature type chosen: " + key + " (raw answer: '" + resp.answer + "')");
+        return true;
+    }
+
+    /**
+     * Relevance-sorted suggestion keys for a creature-type dialog: entries the
+     * dialog annotated with "(me)"/"(opponent)" by onChooseStart, ordered by the
+     * dialog's own sortData (most relevant first) and bounded. Presentation
+     * only — the parser accepts any legal type, listed or not.
+     */
+    public static List<String> suggestedCreatureTypeKeys(Choice choice) {
+        List<String> keys = new ArrayList<>();
+        if (choice == null || choice.getKeyChoices() == null) return keys;
+        for (Map.Entry<String, String> entry : choice.getKeyChoices().entrySet()) {
+            String value = entry.getValue();
+            if (value == null) continue;
+            if (!value.contains("(me") && !value.contains("(opponent")) continue;
+            keys.add(entry.getKey());
+        }
+        Map<String, Integer> sortData = choice.getSortData();
+        keys.sort((a, b) -> {
+            int sa = sortData != null && sortData.get(a) != null ? sortData.get(a) : 0;
+            int sb = sortData != null && sortData.get(b) != null ? sortData.get(b) : 0;
+            if (sa != sb) return Integer.compare(sa, sb);
+            return a.compareTo(b);
+        });
+        if (keys.size() > CREATURE_TYPE_SUGGESTION_LIMIT) {
+            return new ArrayList<>(keys.subList(0, CREATURE_TYPE_SUGGESTION_LIMIT));
+        }
+        return keys;
+    }
+
+    /**
+     * Resolve a free-text creature-type answer to the dialog's CANONICAL key,
+     * or null. Case-insensitive exact-name match against the real keys first;
+     * the decorated value ("Eldrazi (me)") and its bare prefix are accepted as
+     * the same type, because that is what the suggestion list displays. No
+     * fuzzy, prefix or heuristic matching: an unlisted type is legal only when
+     * it is exactly a key.
+     */
+    public static String resolveCreatureTypeKey(Choice choice, String answer) {
+        if (choice == null || choice.getKeyChoices() == null) return null;
+        String a = firstLineOf(answer);
+        if (a == null || a.isEmpty()) return null;
+        a = a.trim();
+        String trimChars = "\"'`*_[]";
+        while (!a.isEmpty() && trimChars.indexOf(a.charAt(0)) >= 0) a = a.substring(1).trim();
+        while (!a.isEmpty() && (trimChars.indexOf(a.charAt(a.length() - 1)) >= 0 || a.endsWith("."))) {
+            a = a.substring(0, a.length() - 1).trim();
+        }
+        if (a.endsWith(".")) a = a.substring(0, a.length() - 1).trim();
+        for (String key : choice.getKeyChoices().keySet()) {
+            if (key.equalsIgnoreCase(a)) return key;
+        }
+        for (Map.Entry<String, String> entry : choice.getKeyChoices().entrySet()) {
+            String value = entry.getValue();
+            if (value == null) continue;
+            if (value.equalsIgnoreCase(a)) return entry.getKey();
+            int annotation = value.indexOf(" (");
+            if (annotation > 0 && value.substring(0, annotation).trim().equalsIgnoreCase(a)) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * A source log name rendered for a prompt: the engine's log names carry
+     * HTML markup ("<font color=…>Cavern of Souls</font>") and sometimes a
+     * trailing "[id]" token, neither of which belongs in an LLM prompt.
+     */
+    static String promptSafeName(String raw) {
+        if (raw == null) return "";
+        String name = raw.replaceAll("<[^>]*>", "").trim();
+        int bracket = name.lastIndexOf(" [");
+        if (bracket > 0 && name.endsWith("]")) {
+            name = name.substring(0, bracket).trim();
+        }
+        return name;
+    }
+
+    /**
+     * Small key-choice dialog: numbered values (sorted by the dialog's sortData,
+     * then key) and a strict number answer. Non-required dialogs additionally
+     * accept 0 to cancel.
+     */
+    private boolean chooseNumberedKeyChoice(Choice choice, Game game) {
+        List<String> keys = new ArrayList<>(choice.getKeyChoices().keySet());
+        Map<String, Integer> sortData = choice.getSortData();
+        keys.sort((a, b) -> {
+            int sa = sortData != null && sortData.get(a) != null ? sortData.get(a) : 0;
+            int sb = sortData != null && sortData.get(b) != null ? sortData.get(b) : 0;
+            if (sa != sb) return Integer.compare(sa, sb);
+            return a.compareTo(b);
+        });
+        StringBuilder prompt = new StringBuilder();
+        prompt.append("=== CHOOSE ONE ===\n");
+        prompt.append(choice.getMessage() == null ? "Choose one" : choice.getMessage()).append("\n");
+        if (choice.getSubMessage() != null && !choice.getSubMessage().isEmpty()) {
+            prompt.append(choice.getSubMessage()).append("\n");
+        }
+        prompt.append("\n");
+        for (int i = 0; i < keys.size(); i++) {
+            prompt.append(i + 1).append(". ")
+                    .append(choice.getKeyChoices().get(keys.get(i))).append("\n");
+        }
+        prompt.append("\nReply with ONLY the number of your choice (e.g., '3')");
+        prompt.append(choice.isRequired() ? "." : ", or '0' to cancel.");
+
+        if (config.isVerboseLogging())
+            logger.info("=== LLM KEY CHOICE ===\n" + prompt + "\n=== END ===");
+
+        LLMResponse resp = chatAndRecord(game, prompt.toString(),
+                "Choice: " + choice.getMessage(), "choose", SIMPLE_NUMBER_VALIDATOR);
+        int idx = parseActionNumber(resp.answer);
+        if (idx == 0 && !choice.isRequired()) {
+            addSelfLog(gameTurnStep(game) + ": Declined choice (" + choice.getMessage() + ")");
+            return false;
+        }
+        if (idx >= 1 && idx <= keys.size()) {
+            String key = keys.get(idx - 1);
+            choice.setChoiceByKey(key, false);
+            addSelfLog(gameTurnStep(game) + ": Chose '" + choice.getKeyChoices().get(key)
+                    + "' (" + choice.getMessage() + ")");
+            return true;
+        }
+        throw new RuntimeException("LLM key choice: invalid index " + idx + " (valid: 1-"
+                + keys.size() + "). Answer: '" + resp.answer + "' for: " + choice.getMessage());
     }
 
     /**
@@ -4024,16 +6095,14 @@ public class LLMPlayer extends ComputerPlayer {
             prompt.append(": Life ").append(p.getLife())
                   .append(", Hand ").append(p.getHand().size())
                   .append(", Graveyard ").append(p.getGraveyard().size()).append("\n");
-            // Show graveyard contents briefly
-            List<UUID> gy = p.getGraveyard().stream().collect(Collectors.toList());
-            if (!gy.isEmpty()) {
-                prompt.append("    Graveyard: ");
-                prompt.append(gy.stream().limit(5).map(id -> {
-                    Card c = game.getCard(id);
-                    return c != null ? c.getName() : "?";
-                }).collect(Collectors.joining(", ")));
-                if (gy.size() > 5) prompt.append(", ...");
-                prompt.append("\n");
+            // Graveyard contents — the SAME render as the priority board state:
+            // every creature card is named, because a creature in the graveyard
+            // is a live Persist/Unearth/recursion target and the old fixed
+            // five-name window could hide it behind a bare ", ...".
+            if (!p.getGraveyard().isEmpty()) {
+                prompt.append("    Graveyard: ")
+                      .append(LLMGameSerializer.formatGraveyardContents(p, game))
+                      .append("\n");
             }
         }
 
@@ -4157,7 +6226,17 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM PILE ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Pile: " + message, "pile", PILE_VALIDATOR);
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Pile: " + message, "pile", PILE_VALIDATOR);
+        } catch (RuntimeException e) {
+            // Pile choice during resolution has no legal pass; forfeit on
+            // an exhausted ladder instead of auto-restoring / technical end.
+            if (forfeitIfLadderExhausted(game, e, "choosePile: " + message)) {
+                return false;
+            }
+            throw e;
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -4192,6 +6271,38 @@ public class LLMPlayer extends ComputerPlayer {
             this.canonicalNumber = canonicalNumber;
             this.mode = mode;
         }
+    }
+
+    /**
+     * Modes to display for this chooseMode() call: the engine-available modes
+     * minus the modes already selected — EXCEPT when the card allows choosing
+     * the same mode more than once ({@code setMayChooseSameModeMoreThanOnce},
+     * e.g. Fiery Confluence). Core's {@link Modes#getAvailableModes} already
+     * keeps repeats available in that case; filtering them back out here
+     * withdrew a legal repeat from the menu.
+     *
+     * <p>Public static so unit tests can exercise the filter without a Game.
+     */
+    public static List<Mode> repeatableModeChoices(Modes modes, List<Mode> available) {
+        if (modes.isMayChooseSameModeMoreThanOnce()) {
+            return new ArrayList<>(available);
+        }
+        return available.stream()
+                .filter(mode -> !modes.getSelectedModes().contains(mode.getId()))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Whether chooseMode() must ask the model. Only a true single-mode ability
+     * may be answered silently: a modal ability is prompted even when just one
+     * option is currently choosable, because core deliberately shows the choose
+     * dialog for one option (Modes.choose) and because silently returning the
+     * last mode committed a mode the model never chose.
+     *
+     * <p>Public static so unit tests can assert the auto-return rule.
+     */
+    public static boolean modeChoiceNeedsPrompt(Modes modes) {
+        return modes.size() > 1;
     }
 
     /**
@@ -4264,24 +6375,41 @@ public class LLMPlayer extends ComputerPlayer {
         // Note: Do NOT early-return when modes.getMode() is pre-set — that
         // causes the LLM to miss ETB keyword choices (e.g. Sire of Seven Deaths)
         // where core XMage pre-assigns a mode before chooseMode is called.
-        // The available.size() == 1 check below handles the single-mode case.
 
-        List<Mode> available = modes.getAvailableModes(source, game).stream()
-                .filter(mode -> !modes.getSelectedModes().contains(mode.getId()))
-                .filter(mode -> mode.getTargets().canChoose(source.getControllerId(), source, game))
-                .collect(Collectors.toList());
+        List<Mode> available = repeatableModeChoices(modes,
+                modes.getAvailableModes(source, game).stream()
+                        .filter(mode -> mode.getTargets().canChoose(source.getControllerId(), source, game))
+                        .collect(Collectors.toList()));
 
         if (available.isEmpty()) {
-            // Null is the correct return here: the stream above filters out
-            // modes that are already in modes.getSelectedModes(), so an empty
-            // list means every mode has already been selected (the normal
-            // completion case for "choose N" spells where all N are chosen).
+            // Null is the correct return here: every mode has already been
+            // selected (the normal completion case for "choose N" spells where
+            // all N are chosen; repeatable modes are capped by getMaxModes).
             // It can also mean no mode can currently target — but that would
             // be a core XMage issue, not an LLM player decision. Returning null
             // signals "no further mode choice needed" to the caller.
             return null;
         }
-        if (available.size() == 1) return available.get(0);
+        // Only a TRUE single-mode ability may be answered silently.
+        // Modal abilities must be prompted even when just one option remains —
+        // core deliberately shows the choose dialog for one option
+        // (Modes.choose: "modal spells must show choose dialog even for 1
+        // option"), and auto-returning the last mode committed a mode the model
+        // never chose (Fiery Confluence resolved (mode 1)(mode 2)(mode 3) after
+        // the model chose only 2 then 1).
+        // Preselect the ONLY legal mode of a modal spell:
+        // a modal spell whose other modes cannot target anything has exactly one
+        // legal choice, so asking the model to pick a printed mode number is a
+        // fake decision — preselect it and let the engine prompt for its target.
+        // Only when NOTHING has been chosen yet: the rule that the last
+        // remaining mode of a "choose N" spell still gets a prompt is preserved.
+        if (modes.size() > 1 && modes.getSelectedModes().isEmpty() && available.size() == 1) {
+            addSelfLog(gameTurnStep(game) + ": Auto-selected the only legal mode for "
+                    + (game.getObject(source.getSourceId()) == null
+                        ? "the spell" : game.getObject(source.getSourceId()).getName()));
+            return available.get(0);
+        }
+        if (!modeChoiceNeedsPrompt(modes)) return available.get(0);
 
         // Canonical numbering: position in the card's FULL printed mode list
         // (modes.values()), so numbers match the card and the game log's
@@ -4319,7 +6447,18 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM MODE ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Mode: " + cardName, "mode", SIMPLE_NUMBER_VALIDATOR);
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Mode: " + cardName, "mode", SIMPLE_NUMBER_VALIDATOR);
+        } catch (RuntimeException e) {
+            // Mode selection is a non-priority callback. An exhausted
+            // empty-answer ladder here used to escape into the engine's
+            // auto-restore; forfeit the seat instead.
+            if (forfeitIfLadderExhausted(game, e, "mode choice [" + cardName + "]")) {
+                return null;
+            }
+            throw e;
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -4354,8 +6493,16 @@ public class LLMPlayer extends ComputerPlayer {
             // Same lowered-effort treatment as chatAndRecord's format
             // correction (attempt index 3 = one rung below configured effort).
             String correctionEffort = effortForAttempt(3);
-            resp = chatAndRecordWithRetryWithEffort(correctionPrompt, "Mode correction: " + cardName,
-                    "mode-corrected", turn, phaseStep, correctionEffort);
+            try {
+                resp = chatAndRecordWithRetryWithEffort(correctionPrompt, "Mode correction: " + cardName,
+                        "mode-corrected", turn, phaseStep, correctionEffort);
+            } catch (RuntimeException e) {
+                // Same non-priority callback guard on the mode correction.
+                if (forfeitIfLadderExhausted(game, e, "mode correction [" + cardName + "]")) {
+                    return null;
+                }
+                throw e;
+            }
             if (resp.answer != null) {
                 String cleaned = stripDecisionPrefix(resp.answer);
                 if (!cleaned.equals(resp.answer)) {
@@ -4446,8 +6593,18 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM TRIGGER ORDER ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Order triggers on stack", "order",
-                numberInRange(1, abilities.size()));
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Order triggers on stack", "order",
+                    numberInRange(1, abilities.size()));
+        } catch (RuntimeException e) {
+            // Trigger ordering has no legal pass; forfeit on an exhausted
+            // ladder instead of auto-restoring / technical end.
+            if (forfeitIfLadderExhausted(game, e, "chooseTriggeredAbility")) {
+                return abilities.get(0);
+            }
+            throw e;
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -4490,8 +6647,18 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM REPLACEMENT ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Choose replacement effect", "replacement",
-                numberInRange(1, effectsMap.size()));
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Choose replacement effect", "replacement",
+                    numberInRange(1, effectsMap.size()));
+        } catch (RuntimeException e) {
+            // Replacement-effect choice has no legal pass; forfeit on an
+            // exhausted ladder instead of auto-restoring / technical end.
+            if (forfeitIfLadderExhausted(game, e, "chooseReplacementEffect")) {
+                return 0;
+            }
+            throw e;
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -4534,8 +6701,18 @@ public class LLMPlayer extends ComputerPlayer {
             logger.info("=== LLM AMOUNT ===\n" + prompt + "\n=== END ===");
 
         String amtMsg = (message != null && message.length() > 80) ? message.substring(0, 80) + "..." : message;
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Amount: " + amtMsg, "amount",
-                numberInRange(min, max));
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Amount: " + amtMsg, "amount",
+                    numberInRange(min, max));
+        } catch (RuntimeException e) {
+            // Numeric amount has no legal pass; forfeit on an exhausted
+            // ladder instead of auto-restoring / technical end.
+            if (forfeitIfLadderExhausted(game, e, "getAmount: " + amtMsg)) {
+                return min;
+            }
+            throw e;
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -4597,7 +6774,17 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM ANNOUNCE X ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Announce X: " + message, "announcex", SIMPLE_NUMBER_VALIDATOR);
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Announce X: " + message, "announcex", SIMPLE_NUMBER_VALIDATOR);
+        } catch (RuntimeException e) {
+            // X announcement has no legal pass; forfeit on an exhausted
+            // ladder instead of auto-restoring / technical end.
+            if (forfeitIfLadderExhausted(game, e, "announceX: " + message)) {
+                return min;
+            }
+            throw e;
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -4716,7 +6903,16 @@ public class LLMPlayer extends ComputerPlayer {
             logger.info("=== LLM TARGET AMOUNT ===\n" + prompt + "\n=== END ===");
 
         String srcName = (source != null) ? game.getObject(source.getSourceId()).getName() : "spell";
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Target+amount: " + srcName, "targetamount");
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Target+amount: " + srcName, "targetamount");
+        } catch (RuntimeException e) {
+            // Same terminal-seat guard as the other target funnels: a dead
+            // client-key seat must forfeit here too. This call site had no catch
+            // at all, so a bridge timeout escaped into GameImpl.playPriority's
+            // auto-restore (FATAL game error, rollback, re-dispatch, ladder).
+            return failTargetChoice(game, target, e, true);
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -4783,47 +6979,87 @@ public class LLMPlayer extends ComputerPlayer {
         if (messages == null || messages.isEmpty())
             return super.getMultiAmountWithIndividualConstraints(outcome, messages, totalMin, totalMax, type, game);
 
-        // Single option — no choice needed
-        if (messages.size() == 1) {
-            return Collections.singletonList(totalMax);
+        // A NON-DEGENERATE singleton range must be asked, never auto-answered.
+        // CombatGroup opens this callback for a single blocker of a trampling
+        // attacker with totalMin = current lethal damage and totalMax = the
+        // attacker's damage. The old unconditional [totalMax] shortcut assigned
+        // every point to that blocker and silently lost the excess (a 5/3
+        // trampler dealt all 5 to a 3/2 blocker and the defender took 0
+        // instead of 3).
+        // Only a fixed range (totalMin == totalMax) may skip the provider call.
+        if (messages.size() == 1 && totalMin == totalMax) {
+            return Collections.singletonList(totalMin);
         }
 
+        boolean trample = isTrampleDistribution(type);
         StringBuilder prompt = new StringBuilder();
-        prompt.append("=== DISTRIBUTE AMOUNT ===\n");
-        prompt.append("Task: ").append(type.getHeader()).append("\n");
-        prompt.append("Total to distribute: ").append(totalMin).append(" to ").append(totalMax).append("\n\n");
-
-        String situation = LLMGameSerializer.buildSituationSummary(game, getId());
-        prompt.append("Board: ").append(situation).append("\n\n");
-
-        prompt.append("Options (distribute the total among these):\n");
-        for (int i = 0; i < messages.size(); i++) {
-            MultiAmountMessage m = messages.get(i);
-            prompt.append(i + 1).append(". ").append(m.message);
-            prompt.append(" [min ").append(m.min).append(", max ").append(m.max).append("]");
-            if (m.defaultValue > 0) {
-                prompt.append(" — default: ").append(m.defaultValue);
+        if (trample) {
+            // Ask for the assignment TO BLOCKERS, not for the trample amount:
+            // the callback returns one value per blocker and CombatGroup
+            // computes `trample = damage - sum(assignments)` itself.
+            prompt.append("=== ASSIGN COMBAT DAMAGE — TRAMPLE ===\n");
+            if (type.getHeader() != null) prompt.append(type.getHeader()).append("\n");
+            prompt.append("\nBlockers, in answer order:\n");
+            for (int i = 0; i < messages.size(); i++) {
+                MultiAmountMessage m = messages.get(i);
+                prompt.append(i + 1).append(". ").append(m.message)
+                        .append(" — currently lethal: ").append(m.defaultValue)
+                        .append(" (minimum legal: ").append(m.min)
+                        .append(", maximum legal: ").append(m.max).append(")\n");
             }
-            prompt.append("\n");
+            prompt.append("\nAssign between ").append(totalMin).append(" and ").append(totalMax)
+                    .append(" total damage among ").append(messages.size())
+                    .append(messages.size() == 1 ? " blocker.\n" : " blockers.\n");
+            prompt.append("Damage not assigned to blockers tramples through to the defender.\n");
+            prompt.append("Assigning more than the minimum is legal; overkill and uneven distributions are allowed.\n");
+            List<String> examples = trampleExamples(messages, totalMin, totalMax);
+            if (!examples.isEmpty()) {
+                prompt.append("Examples: ").append(String.join("; ", examples)).append(".\n");
+            }
+            prompt.append("Answer position maps to the blocker at that position — duplicate names keep distinct positions.\n");
+        } else {
+            prompt.append("=== DISTRIBUTE AMOUNT ===\n");
+            prompt.append("Task: ").append(type.getHeader()).append("\n");
+            prompt.append("Total to distribute: ").append(totalMin).append(" to ").append(totalMax).append("\n\n");
+
+            String situation = LLMGameSerializer.buildSituationSummary(game, getId());
+            prompt.append("Board: ").append(situation).append("\n\n");
+
+            prompt.append("Options (distribute the total among these):\n");
+            for (int i = 0; i < messages.size(); i++) {
+                MultiAmountMessage m = messages.get(i);
+                prompt.append(i + 1).append(". ").append(m.message);
+                prompt.append(" [minimum legal: ").append(m.min)
+                        .append(", maximum legal: ").append(m.max).append("]");
+                if (m.defaultValue > 0) {
+                    prompt.append(" — current default: ").append(m.defaultValue);
+                }
+                prompt.append("\n");
+            }
         }
 
-        prompt.append("\nReply with ").append(messages.size())
-              .append(" comma-separated numbers, one per option above (e.g., '3,0,2' for 3 options). No reasoning text — the answer line must contain exactly ")
-              .append(messages.size()).append(" numbers.\n");
-        prompt.append("The sum must be between ").append(totalMin).append(" and ").append(totalMax).append(".\n");
-        prompt.append("Each value must respect its min/max constraint. Missing values are an error — provide exactly one number per option.\n");
+        prompt.append("\nReply with EXACTLY ").append(messages.size())
+              .append(messages.size() == 1 ? " integer" : " comma-separated integers")
+              .append(" in ").append(trample ? "blocker" : "option").append(" order");
+        if (messages.size() > 1) {
+            prompt.append(" (e.g., '3,0,2' for 3 options)");
+        }
+        prompt.append(". No prose, no units, no extra numbers — the answer line must contain exactly ")
+              .append(messages.size()).append(" number(s).\n");
+        prompt.append("Each value must be between its minimum legal and maximum legal value; the sum must be between ")
+              .append(totalMin).append(" and ").append(totalMax).append(".\n");
 
         if (config.isVerboseLogging())
             logger.info("=== LLM MULTI-AMOUNT ===\n" + prompt + "\n=== END ===");
 
-        // Parse comma-separated numbers, clamp per-option, and retry if the
-        // clamped sum exceeds totalMax. Clamping happens BEFORE the sum check,
-        // so individually-valid values can collectively exceed totalMax. Rather
-        // than silently submitting an over-limit sum, re-prompt the LLM with
-        // a correction message (Fail Fast: no silent fallback).
-        List<Integer> result = new ArrayList<>();
+        // Parse STRICTLY: exactly one integer per displayed option in stable
+        // order. A wrong count, prose, an out-of-range value or an invalid total
+        // is rejected into the bounded correction path — never clamped, never
+        // back-filled with a min/max/default assignment, never digit-mined out
+        // of prose.
+        List<Integer> result = null;
         LLMResponse resp = null;
-        int lastSum = 0;
+        String lastError = null;
         int maxRetries = 3;
         for (int attempt = 0; attempt < maxRetries; attempt++) {
             String currentPrompt;
@@ -4831,67 +7067,193 @@ public class LLMPlayer extends ComputerPlayer {
                 currentPrompt = prompt.toString();
             } else {
                 currentPrompt = prompt.toString() + "\n\n"
-                        + "ERROR: Your previous answer summed to " + lastSum
-                        + ", but the total must be between " + totalMin + " and " + totalMax
-                        + ". Each value was clamped to its [min,max] range.\n"
-                        + "Please redistribute so the sum does not exceed " + totalMax + ".";
+                        + "ERROR: Your previous answer ('" + resp.answer + "') was rejected: "
+                        + lastError + "\n"
+                        + "Reply again with exactly " + messages.size()
+                        + (messages.size() == 1 ? " integer" : " comma-separated integers")
+                        + " in " + (trample ? "blocker" : "option")
+                        + " order, each inside its legal range and with a legal total.";
             }
 
             if (config.isVerboseLogging())
                 logger.info("=== LLM MULTI-AMOUNT (attempt " + (attempt + 1) + ") ===\n" + currentPrompt + "\n=== END ===");
 
-            resp = chatAndRecord(game, currentPrompt, "Distribute: " + type.getTitle(), "distribute");
+            try {
+                resp = chatAndRecord(game, currentPrompt, "Distribute: " + type.getTitle(), "distribute");
+            } catch (RuntimeException e) {
+                // A distribution has no legal pass; forfeit on an exhausted
+                // ladder instead of auto-restoring / technical end. The engine is
+                // unwinding the concede, so the heuristic defaults are harmless.
+                if (forfeitIfLadderExhausted(game, e,
+                        "getMultiAmountWithIndividualConstraints: " + type.getTitle())) {
+                    return super.getMultiAmountWithIndividualConstraints(outcome, messages,
+                            totalMin, totalMax, type, game);
+                }
+                throw e;
+            }
 
             if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
                 logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
 
-            // Parse comma-separated numbers from the FIRST LINE only —
-            // reasoning digits in later lines must not leak into the parse
-            // Fail Fast on a count mismatch instead of
-            // back-filling defaults: part i maps to option i positionally,
-            // so guessing would silently misassign the distribution.
-            String[] parts = firstLineOf(resp.answer).replaceAll("[^0-9,\\-]", "").split(",");
-            if (parts.length != messages.size()) {
-                throw new RuntimeException("Multi-amount parse: expected " + messages.size()
-                        + " comma-separated values on the answer line but got " + parts.length
-                        + " ('" + firstLineOf(resp.answer) + "')");
-            }
-            result = new ArrayList<>();
-            for (int i = 0; i < messages.size(); i++) {
-                int val;
-                try {
-                    val = Integer.parseInt(parts[i].trim());
-                } catch (NumberFormatException e) {
-                    throw new RuntimeException("Failed to parse LLM multi-amount response: '"
-                            + resp.answer + "' (part " + i + ": '" + parts[i].trim() + "')", e);
+            List<Integer> parsed = parseMultiAmountAnswerStrict(resp.answer, messages.size());
+            if (parsed == null) {
+                lastError = "the answer line must be exactly " + messages.size()
+                        + (messages.size() == 1 ? " integer" : " comma-separated integers")
+                        + ", one per " + (trample ? "blocker" : "option")
+                        + " in the displayed order (no prose, no units, no extra numbers).";
+            } else {
+                lastError = null;
+                for (int i = 0; i < parsed.size(); i++) {
+                    int val = parsed.get(i);
+                    MultiAmountMessage m = messages.get(i);
+                    if (val < m.min || val > m.max) {
+                        lastError = (trample ? "blocker " : "option ") + (i + 1)
+                                + " was assigned " + val + ", outside its legal range "
+                                + m.min + ".." + m.max + ".";
+                        break;
+                    }
                 }
-                // Clamp to per-option constraints
-                val = Math.max(messages.get(i).min, Math.min(messages.get(i).max, val));
-                result.add(val);
+                if (lastError == null) {
+                    int sum = parsed.stream().mapToInt(Integer::intValue).sum();
+                    if (sum < totalMin || sum > totalMax) {
+                        lastError = "the total was " + sum + ", outside the legal total "
+                                + totalMin + ".." + totalMax + ".";
+                    } else {
+                        if (trample) {
+                            addSelfLog(gameTurnStep(game) + ": Assigned " + sum + " of " + totalMax
+                                    + " damage across " + messages.size() + " blocker(s); "
+                                    + (totalMax - sum) + " tramples through (" + type.getTitle() + ")");
+                        } else {
+                            addSelfLog(gameTurnStep(game) + ": Distributed " + sum + " across "
+                                    + messages.size() + " options (" + type.getTitle() + ")");
+                        }
+                        return parsed;
+                    }
+                }
             }
 
-            // Ensure total is within bounds
-            int sum = result.stream().mapToInt(Integer::intValue).sum();
-            if (sum >= totalMin && sum <= totalMax) {
-                // Sum is valid — accept the result
-                addSelfLog(gameTurnStep(game) + ": Distributed " + sum + " across " + messages.size()
-                        + " options (" + type.getTitle() + ")");
-                return result;
-            }
-
-            // Sum is out of bounds — retry if attempts remain, else throw
-            lastSum = sum;
             if (config.isVerboseLogging())
-                logger.info("Multi-amount sum " + sum + " outside [" + totalMin + "," + totalMax
-                        + "] on attempt " + (attempt + 1) + ", will retry");
-            addSelfLog(gameTurnStep(game) + ": Multi-amount sum " + sum + " outside ["
-                    + totalMin + "," + totalMax + "] on attempt " + (attempt + 1) + ", retrying");
+                logger.info("Multi-amount answer rejected on attempt " + (attempt + 1) + ": " + lastError
+                        + " — answer: '" + resp.answer + "'");
+            addSelfLog(gameTurnStep(game) + ": Multi-amount answer rejected on attempt "
+                    + (attempt + 1) + " (" + lastError + "), retrying");
         }
 
         // All retries exhausted — Fail Fast
-        throw new RuntimeException("Multi-amount sum " + lastSum + " outside [" + totalMin + "," + totalMax
-                + "] after " + maxRetries + " attempts. LLM answer: " + resp.answer);
+        throw new RuntimeException("Multi-amount distribution rejected after " + maxRetries
+                + " attempts (" + lastError + "). LLM answer: " + (resp == null ? "<none>" : resp.answer));
     }
+
+    /**
+     * Whether this distribution is CombatGroup's trample damage assignment.
+     * Detected from the MultiAmountType the ENGINE built for the dialog
+     * ("Assign combat damage (with trample)" / "(Unassigned damage tramples
+     * through)") — no core rule is special-cased and no other distribution is
+     * affected.
+     */
+    public static boolean isTrampleDistribution(MultiAmountType type) {
+        if (type == null) return false;
+        String title = type.getTitle();
+        String header = type.getHeader();
+        return (title != null && title.toLowerCase(Locale.ROOT).contains("trample"))
+                || (header != null && header.toLowerCase(Locale.ROOT).contains("trample"));
+    }
+
+    /**
+     * Strict positional distribution parse used by
+     * {@link #getMultiAmountWithIndividualConstraints}: the FIRST answer line
+     * must be exactly {@code count} comma-separated integers. Deliberately no
+     * digit extraction from prose, no count back-fill and no clamping — a
+     * malformed line returns null so the caller's bounded correction can ask
+     * again (a wrong parse would silently misassign a whole combat).
+     *
+     * <p>Only surrounding quotes/brackets and a trailing period/semicolon are
+     * tolerated as formatting; every token must be digits-only.
+     *
+     * @return the values in answer order, or null when the line is not exactly
+     *         {@code count} plain integers.
+     */
+    public static List<Integer> parseMultiAmountAnswerStrict(String answer, int count) {
+        if (count <= 0) return null;
+        String line = firstLineOf(answer);
+        if (line == null || line.isEmpty()) return null;
+        String trimChars = "\"'`[]()";
+        while (!line.isEmpty() && trimChars.indexOf(line.charAt(0)) >= 0) line = line.substring(1).trim();
+        while (!line.isEmpty()) {
+            char last = line.charAt(line.length() - 1);
+            if (trimChars.indexOf(last) < 0 && last != '.' && last != ';') break;
+            line = line.substring(0, line.length() - 1).trim();
+        }
+        String[] parts = line.split(",", -1);
+        if (parts.length != count) return null;
+        List<Integer> values = new ArrayList<>(count);
+        for (String part : parts) {
+            String token = part.trim();
+            if (token.isEmpty() || !token.matches("[0-9]+")) return null;
+            try {
+                values.add(Integer.parseInt(token));
+            } catch (NumberFormatException overflow) {
+                return null;
+            }
+        }
+        return values;
+    }
+
+    /**
+     * A few LEGAL example assignments for a trample prompt, each with its
+     * resulting trample. Derived from the actual messages/bounds — the prompt
+     * never enumerates every combination, just the constraints, the formula and
+     * distinct examples (overkill and uneven splits included).
+     */
+    public static List<String> trampleExamples(List<MultiAmountMessage> messages, int totalMin, int totalMax) {
+        List<String> examples = new ArrayList<>();
+        if (messages == null || messages.isEmpty()) return examples;
+        int n = messages.size();
+        // 1) everything on the first blocker (maximum overkill).
+        int firstAll = Math.min(messages.get(0).max, totalMax);
+        List<Integer> allFirst = new ArrayList<>(Collections.nCopies(n, 0));
+        for (int i = 1; i < n; i++) allFirst.set(i, messages.get(i).min);
+        allFirst.set(0, firstAll);
+        addTrampleExample(examples, allFirst, totalMax, totalMin);
+        // 2) the engine's own lethal split = the minimum legal total.
+        List<Integer> lethalSplit = new ArrayList<>();
+        int sum = 0;
+        for (MultiAmountMessage m : messages) {
+            int value = Math.max(m.min, Math.min(m.max, m.defaultValue));
+            lethalSplit.add(value);
+            sum += value;
+        }
+        if (sum < totalMin) {
+            int add = Math.min(totalMin - sum, messages.get(0).max - lethalSplit.get(0));
+            lethalSplit.set(0, lethalSplit.get(0) + add);
+        }
+        addTrampleExample(examples, lethalSplit, totalMax, totalMin);
+        // 3) the maximum legal total spread over the front blockers (no trample).
+        List<Integer> maxSpread = new ArrayList<>();
+        int left = totalMax;
+        for (MultiAmountMessage m : messages) {
+            int value = Math.max(m.min, Math.min(m.max, left));
+            maxSpread.add(value);
+            left -= value;
+        }
+        addTrampleExample(examples, maxSpread, totalMax, totalMin);
+        return examples;
+    }
+
+    private static void addTrampleExample(List<String> examples, List<Integer> values,
+                                          int totalMax, int totalMin) {
+        int sum = values.stream().mapToInt(Integer::intValue).sum();
+        if (sum < totalMin || sum > totalMax) return;
+        StringBuilder entry = new StringBuilder();
+        for (int i = 0; i < values.size(); i++) {
+            if (i > 0) entry.append(',');
+            entry.append(values.get(i));
+        }
+        entry.append(" = ").append(totalMax - sum).append(" trample");
+        if (!examples.contains(entry.toString())) examples.add(entry.toString());
+        if (examples.size() >= 3) return;
+    }
+
 
     // --- Choose which spell ability to cast (Adventure, MDFC, split cards) ---
 
@@ -4911,7 +7273,19 @@ public class LLMPlayer extends ComputerPlayer {
             Map<UUID, SpellAbility> usable = PlayerImpl.getCastableSpellAbilities(game, this.getId(), card,
                     game.getState().getZone(card.getId()), noMana);
             abilities = usable.values().stream()
-                    .filter(a -> a.getTargets().canChoose(getId(), a, game))
+                    // Mode-aware target gate: AbilityImpl.getTargets() is the
+                    // CURRENT mode's targets only — the first printed mode for a
+                    // fresh spell — so a modal spell whose first mode cannot
+                    // target was dropped even when another mode could. Pyroblast
+                    // ("counter target spell if it's blue" / "destroy target
+                    // permanent if it's blue") was offered by buildActionList's
+                    // mode-aware hasLegalModalMode but then refused here on every
+                    // empty-stack attempt (turns 11, 13 and 15 of the reproduced
+                    // game: "rejected by the game engine" with no CHOOSE MODE step).
+                    // canChooseTarget is the engine's own modal check — every
+                    // mode, honoring getMinModes() — the same one
+                    // SpellAbility.canActivate uses.
+                    .filter(a -> a.canChooseTarget(game, getId()))
                     .collect(Collectors.toList());
         } finally {
             if (wasFaceDown) {
@@ -4945,8 +7319,18 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM CAST SIDE ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt.toString(), "Cast side: " + card.getName(), "castside",
-                numberInRange(1, abilities.size()));
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt.toString(), "Cast side: " + card.getName(), "castside",
+                    numberInRange(1, abilities.size()));
+        } catch (RuntimeException e) {
+            // Choosing a cast side has no legal pass; forfeit on an
+            // exhausted ladder instead of auto-restoring / technical end.
+            if (forfeitIfLadderExhausted(game, e, "chooseAbilityForCast: " + card.getName())) {
+                return abilities.get(0);
+            }
+            throw e;
+        }
 
         if (config.isVerboseLogging() && resp.thinking != null && !resp.thinking.isEmpty())
             logger.info("=== LLM THINKING ===\n" + resp.thinking + "\n=== END ===");
@@ -5061,7 +7445,7 @@ public class LLMPlayer extends ComputerPlayer {
                     target.getMinNumberOfTargets(), target.getMaxNumberOfTargets(),
                     cards, players, target, source, game, false, providerCall);
         } catch (RuntimeException e) {
-            return failPreGameTargetChoice(game, target, e, providerCall.started);
+            return failTargetChoice(game, target, e, providerCall.started);
         }
     }
 
@@ -5070,12 +7454,24 @@ public class LLMPlayer extends ComputerPlayer {
      * live game state's zone for that id doesn't match the zone the Target is
      * asking for. Player targets (target.getZone() == null, usually for
      * damage-to-any-target) always pass — players persist across restores.
+     * {@code Zone.ALL} targets also always pass: ALL is the engine's
+     * "permanent or player" marker, not a zone, so no live zone can ever equal it
+     * and comparing against it would drop every card-backed permanent.
      * Battlefield-target checks allow EITHER a resolvable Permanent or a Card
      * whose live zone is BATTLEFIELD (transformed copies / tokens resolve as
      * Permanent without a backing Card).
      */
     private boolean isStaleForZone(UUID id, Zone targetZone, Game game) {
         if (targetZone == null) return false;  // player targets
+        // Zone.ALL is not a zone: TargetPermanentOrPlayer ("target permanent or
+        // player", Ajani / any-target) declares it while offering battlefield
+        // permanents and players. Their live zone is BATTLEFIELD (or none, for a
+        // player), never ALL, so the card-vs-zone check below marked EVERY
+        // card-backed permanent stale and left only tokens and players — game
+        // one game offered 2 tokens + 2 players while Sand Scout and Nethergoyf
+        // were on the battlefield. No zone expectation applies to an ALL target;
+        // the candidates are already the concrete objects the engine enumerated.
+        if (targetZone == Zone.ALL) return false;
         Card c = game.getCard(id);
         if (c != null && game.getState().getZone(id) != targetZone) {
             return true;  // the card exists but is in a different zone than the target expects
@@ -5114,7 +7510,7 @@ public class LLMPlayer extends ComputerPlayer {
                     target.getMinNumberOfTargets(), max,
                     cards, target, source, game, true, providerCall);
         } catch (RuntimeException e) {
-            return failPreGameTargetChoice(game, target, e, providerCall.started);
+            return failTargetChoice(game, target, e, providerCall.started);
         }
     }
 
@@ -5146,7 +7542,7 @@ public class LLMPlayer extends ComputerPlayer {
                     target.getMinNumberOfTargets(), max,
                     cards, target, source, game, true, providerCall);
         } catch (RuntimeException e) {
-            return failPreGameTargetChoice(game, target, e, providerCall.started);
+            return failTargetChoice(game, target, e, providerCall.started);
         }
     }
 
@@ -5192,7 +7588,28 @@ public class LLMPlayer extends ComputerPlayer {
         boolean isMulliganBottom = reason != null
                 && reason.contains("to put on the bottom of your library");
         boolean isSurveil = reason != null && reason.contains("(Surveil)");
+        // Zero-choice library search: the "you MUST choose
+        // a card" warning was appended unconditionally, so two Infernal Tutor
+        // searches with 0 legal copies printed both "0 valid card choice(s)" and
+        // the MUST warning and invited an illegal pick. Count the legal choices
+        // from the SAME TargetCard.canTarget gate the option list uses.
+        int legalLibraryChoices = -1;
+        if (isLibrarySearch && target instanceof TargetCard) {
+            legalLibraryChoices = 0;
+            for (Card candidateCard : cards) {
+                try {
+                    if (((TargetCard) target).canTarget(getId(), candidateCard.getId(), source, game)) {
+                        legalLibraryChoices++;
+                    }
+                } catch (RuntimeException probeFailure) {
+                    legalLibraryChoices = -1;  // unknown — keep the old warning
+                    break;
+                }
+            }
+        }
+        boolean noLegalLibraryChoice = isLibrarySearch && legalLibraryChoices == 0;
         prompt.append(isLegendRule ? "=== LEGENDARY RULE ===\n"
+                : isSurveil ? "=== SURVEIL ===\n"
                 : isLibrarySearch ? "=== LIBRARY SEARCH ===\n" : "=== TARGET SELECTION ===\n");
         if (isLegendRule) {
             prompt.append("Two or more legendary permanents with the same name are on your battlefield.\n");
@@ -5214,8 +7631,22 @@ public class LLMPlayer extends ComputerPlayer {
         if (reason != null && !reason.isEmpty())
             prompt.append("Reason: ").append(reason).append("\n");
 
-        if (isLibrarySearch) {
-            prompt.append("WARNING: You MUST choose a card — you already paid the cost to search.\n");
+        if (isSurveil) {
+            // A surveil is NOT a library search. It reaches this picker as a
+            // Zone.LIBRARY TargetCard, so isLibrarySearch was true and the prompt
+            // claimed the cost had been paid and a card MUST be chosen — both
+            // false: keeping the card on top is legal, and option 0 is exactly
+            // that branch. State the two legal outcomes instead. The 0..1 options
+            // below are unchanged (0 = keep on top, 1 = put the card into the
+            // graveyard).
+            prompt.append("Put it into your graveyard, or keep it on top.\n");
+        } else if (isLibrarySearch) {
+            if (noLegalLibraryChoice) {
+                prompt.append("No legal card in this library matches the search — there is nothing to choose.\n");
+                prompt.append("Reply 0 to cancel the search (choosing a card is impossible).\n");
+            } else {
+                prompt.append("WARNING: You MUST choose a card — you already paid the cost to search.\n");
+            }
         }
 
         int totalTargets = cards.size() + players.size();
@@ -5249,7 +7680,13 @@ public class LLMPlayer extends ComputerPlayer {
 
         prompt.append("Available targets:\n");
 
-        // Zone-aware formatting for cards
+        // Zone-aware formatting for cards. The target's declared zone is NOT
+        // enough: an "any target" effect (Lightning Bolt, Wrenn and Six −1,
+        // Galvanic Discharge) declares Zone.ALL, so a PERMANENT resolved from
+        // that list would otherwise fall into the name-only branch and lose its
+        // controller label, leaving same-name permanents indistinguishable.
+        // Decide per CARD: anything on the battlefield renders through the choice
+        // formatter, which carries "[controller's]" (plus TAPPED/SICK/counters).
         boolean onBattlefield = target != null && target.getZone() == Zone.BATTLEFIELD;
         boolean inHand = target != null && target.getZone() == Zone.HAND;
         boolean canValidate = (target != null && target.getZone() == Zone.LIBRARY && target instanceof TargetCard);
@@ -5258,7 +7695,8 @@ public class LLMPlayer extends ComputerPlayer {
         for (int i = 0; i < cards.size(); i++) {
             Card c = cards.get(i);
             String line;
-            if (onBattlefield) {
+            boolean battlefieldCard = game.getBattlefield().getPermanent(c.getId()) != null;
+            if (onBattlefield || battlefieldCard) {
                 line = (i + 1) + ". " + LLMGameSerializer.formatCardForChoiceOnce(game, getId(), c);
             } else if (inHand) {
                 line = (i + 1) + ". " + LLMGameSerializer.formatCardForChoiceOnce(game, getId(), c);
@@ -5309,7 +7747,7 @@ public class LLMPlayer extends ComputerPlayer {
         }
 
         // Cancel option
-        boolean optional = (min == 0);
+        boolean optional = (min == 0) || noLegalLibraryChoice;  // 0 is the only legal answer with no legal card
         if (optional) {
             prompt.append("0. Cancel — decline to choose any targets (skip this ability)\n");
         }
@@ -5340,11 +7778,30 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM TARGET SELECTION ===\n" + prompt + "\n=== END ===");
 
+        // Compact conversation-history label for this exchange. The old
+        // hard-coded "Target: " + sourceName mislabelled non-target card picks
+        // (surveil / legend rule / mulligan bottom) in the history the model
+        // sees on later decisions (the model once quoted "Target: Raucous Theater"
+        // back at a priority prompt). Name the real decision kind; keep the
+        // "Target: " shape for actual targeting so nothing else changes.
+        String decisionSummary;
+        if (isLegendRule) {
+            decisionSummary = "Legend rule: choose one of " + cards.size()
+                    + " legendary copies to keep";
+        } else if (isMulliganBottom) {
+            decisionSummary = "Mulligan: choose a card to put on the bottom of your library";
+        } else if (isSurveil) {
+            decisionSummary = "Surveil: choose up to one card to put into your graveyard"
+                    + (source != null ? " (source: " + sourceName + ")" : "");
+        } else {
+            decisionSummary = "Target: " + sourceName;
+        }
+
         // Prompt assembly is done — from here on a throw is a provider/parse
         // failure, not an assembly failure (the funnel's catch reads this).
         providerCall.started = true;
         LLMResponse resp = chatAndRecord(game, prompt.toString(),
-                "Target: " + sourceName,
+                decisionSummary,
                 "target", COMMA_NUMBERS_VALIDATOR);
         if (config.isVerboseLogging()) {
             logger.info("LLM choice: '" + resp.answer + "'");
@@ -5366,7 +7823,10 @@ public class LLMPlayer extends ComputerPlayer {
             if (isMulliganBottom) {
                 declineLabel = "Declined mulligan bottom-card";
             } else if (isSurveil) {
-                declineLabel = "Declined surveil for " + sourceName;
+                // Option 0 in PlayerImpl.doSurveil's 0..1 TargetCard is "keep the
+                // card on top", not a declined choice: the card is not milled
+                // (8 occurrences across 4 games logged as declined).
+                declineLabel = "Kept on top (surveil) for " + sourceName;
             } else {
                 declineLabel = "Declined targeting for " + sourceName;
             }
@@ -5378,6 +7838,12 @@ public class LLMPlayer extends ComputerPlayer {
         boolean foundAny = false;
         int addedCount = 0;
         int maxTargets = max;
+        // A validated library search marks filter-mismatched cards
+        // [INVALID — does not match filter] in the prompt. Such an index must
+        // never be applied (Birthing Ritual's blind retry answered "1"
+        // and put Windswept Heath onto the battlefield). validIndices is the
+        // authoritative set for this decision.
+        boolean invalidSelection = false;
         // Tokenisation lives in LLMAnswerParser: it splits on commas OR
         // whitespace (the validator's own accept-set) — "18   2       19  18"
         // used to arrive here as ONE token, and the NumberFormatException was
@@ -5402,6 +7868,12 @@ public class LLMPlayer extends ComputerPlayer {
                 break;
             }
             if (idx >= 0 && idx < cards.size()) {
+                if (validIndices != null && !validIndices.contains(idx)) {
+                    invalidSelection = true;
+                    logger.warn("presentTargetChoice: rejecting target index " + number
+                            + " — the prompt marked it [INVALID — does not match filter]");
+                    continue;
+                }
                 if (useCardAdd) {
                     ((TargetCard) target).add(cards.get(idx).getId(), game);
                 } else {
@@ -5432,13 +7904,28 @@ public class LLMPlayer extends ComputerPlayer {
             }
         }
 
-        // If required selection got no parsable number, or got fewer than the
-        // minimum required targets, retry up to 2 times. A partially-successful
-        // first parse (e.g. "1,99" → picks 1, ignores 99) sets foundAny=true but
-        // may still be below min — retry regardless of foundAny in that case.
-        for (int retry = 0; !optional && (target.getTargets().size() < min) && retry < 2; retry++) {
-            String retryPrompt = "ERROR: Your previous answer ('" + resp.answer
-                    + "') contained no valid target numbers. "
+        // An invalid index triggers a re-ask only when it was the whole
+        // answer; an invalid extra named alongside a legal selection is
+        // ignored, exactly as before (the legal pick is already recorded).
+        invalidSelection = invalidSelection && addedCount == 0;
+
+        // If required selection got no parsable number, got fewer than the
+        // minimum required targets, or named only indices the prompt itself
+        // marked [INVALID — does not match filter], retry up to 2 times with
+        // the ORIGINAL prompt (candidate list included) plus the error. A
+        // partially-successful first parse (e.g. "1,99" → picks 1, ignores 99)
+        // sets foundAny=true but may still be below min — retry regardless of
+        // foundAny in that case. An invalid index never counts as a selection:
+        // it is rejected before add()/addTarget() and re-asked, never applied.
+        for (int retry = 0; retry < 2; retry++) {
+            boolean belowMin = !optional && (target.getTargets().size() < min);
+            if (!belowMin && !invalidSelection) {
+                break;
+            }
+            String retryPrompt = "ERROR: Your previous answer ('" + resp.answer + "') "
+                    + (invalidSelection
+                            ? "named a choice marked [INVALID — does not match filter] and was rejected. "
+                            : "contained no valid target numbers. ")
                     + "You MUST reply with ONLY the number(s) of your choice(s), comma-separated "
                     + "(e.g., '17' or '3,5'). "
                     + "Pick a number from the valid choices listed above.";
@@ -5448,7 +7935,7 @@ public class LLMPlayer extends ComputerPlayer {
 
             // Re-prompt with the original prompt text plus the error
             String retryFull = prompt.toString() + "\n\n" + retryPrompt;
-            resp = chatAndRecord(game, retryFull, "Target: " + sourceName, "target", COMMA_NUMBERS_VALIDATOR);
+            resp = chatAndRecord(game, retryFull, decisionSummary, "target", COMMA_NUMBERS_VALIDATOR);
 
             if (config.isVerboseLogging()) {
                 logger.info("LLM retry choice: '" + resp.answer + "'");
@@ -5463,9 +7950,17 @@ public class LLMPlayer extends ComputerPlayer {
                 logger.warn("presentTargetChoice retry: skipping unparsable target token '"
                         + skippedToken + "' from answer: '" + resp.answer + "'");
             }
+            int sizeBeforeRetry = target.getTargets().size();
+            boolean invalidThisRetry = false;
             for (int number : retryParsed.numbers()) {
                 int idx = number - 1;
                 if (idx >= 0 && idx < cards.size()) {
+                    if (validIndices != null && !validIndices.contains(idx)) {
+                        invalidThisRetry = true;
+                        logger.warn("presentTargetChoice retry: rejecting target index " + number
+                                + " — the prompt marked it [INVALID — does not match filter]");
+                        continue;
+                    }
                     if (useCardAdd) {
                         ((TargetCard) target).add(cards.get(idx).getId(), game);
                     } else {
@@ -5491,6 +7986,10 @@ public class LLMPlayer extends ComputerPlayer {
                     addSelfLog(gameTurnStep(game) + ": Chose player " + chosen.getName());
                 }
             }
+            // Re-arm the retry condition from the LATEST answer: an invalid
+            // index is retried again only when it did not yield a legal
+            // selection, so one valid pick ends the ladder immediately.
+            invalidSelection = invalidThisRetry && target.getTargets().size() == sizeBeforeRetry;
         }
 
         return target.isChosen(game) && !target.getTargets().isEmpty();
@@ -5506,18 +8005,6 @@ public class LLMPlayer extends ComputerPlayer {
                                                   Ability source, Game game,
                                                   boolean useCardAdd,
                                                   ProviderCallBoundary providerCall) {
-        // Build a compact map: lowercased name -> list of card UUIDs matching it
-        Map<String, List<UUID>> nameMap = new LinkedHashMap<>();
-        List<String> uniqueNames = new ArrayList<>();
-        for (Card c : cards) {
-            String key = c.getName().toLowerCase();
-            if (!nameMap.containsKey(key)) {
-                nameMap.put(key, new ArrayList<>());
-                uniqueNames.add(c.getName());
-            }
-            nameMap.get(key).add(c.getId());
-        }
-
         String sourceName = "card";
         String sourceRule = "";
         if (source != null) {
@@ -5527,6 +8014,66 @@ public class LLMPlayer extends ComputerPlayer {
                 String rule = source.getRule();
                 if (rule != null && !rule.isEmpty()) sourceRule = rule;
             }
+        }
+
+        // A card search is a FILTERED selection, and the filter lives in the
+        // target: TargetCardInLibrary.choose() hands the player the whole
+        // library (TargetCardInLibrary.java:69-77) and TargetImpl.add() checks
+        // nothing, so the player implementation owns the gate. The numbered
+        // path applies TargetCard.canTarget per candidate (validIndices);
+        // this free-text path listed every card in the zone and applied
+        // any name it matched. In the reproduced game, Windswept Heath ("search
+        // your library for a Forest or Plains card") offered the deck's Mountain,
+        // the model named it, and the Mountain entered the battlefield.
+        boolean canValidate = target instanceof TargetCard && source != null;
+        List<Card> eligibleCards = new ArrayList<>();
+        Set<String> offFilterNames = new HashSet<>();
+        for (Card c : cards) {
+            if (canValidate) {
+                boolean legal;
+                try {
+                    legal = ((TargetCard) target).canTarget(getId(), c.getId(), source, game);
+                } catch (RuntimeException probeFailure) {
+                    // Unknown target shape: fail open (the old, unfiltered
+                    // list) rather than hide a card the target may accept.
+                    legal = true;
+                }
+                if (!legal) {
+                    offFilterNames.add(c.getName().toLowerCase());
+                    continue;
+                }
+            }
+            eligibleCards.add(c);
+        }
+
+        if (canValidate && eligibleCards.isEmpty()) {
+            // Nothing in the zone matches the filter. A hidden-zone search may
+            // legally find nothing (CR 701.15b) and the cost is already paid,
+            // so this resolves as a decline — no provider call is spent on a
+            // menu that has no legal entry.
+            String zoneName = target.getZone() != null
+                    ? target.getZone().toString().toLowerCase() : "zone";
+            String note = gameTurnStep(game) + ": No legal card in the searched "
+                    + zoneName + " for " + sourceName + " — nothing to choose";
+            logger.info(note + " (filter: " + reason + ")");
+            addSelfLog(note);
+            if (target.isRequired()) {
+                logger.warn("presentLargeCardTargetChoice: required target has no legal card for "
+                        + sourceName + " (filter: " + reason + ")");
+            }
+            return false;
+        }
+
+        // Build a compact map: lowercased name -> list of card UUIDs matching it
+        Map<String, List<UUID>> nameMap = new LinkedHashMap<>();
+        List<String> uniqueNames = new ArrayList<>();
+        for (Card c : eligibleCards) {
+            String key = c.getName().toLowerCase();
+            if (!nameMap.containsKey(key)) {
+                nameMap.put(key, new ArrayList<>());
+                uniqueNames.add(c.getName());
+            }
+            nameMap.get(key).add(c.getId());
         }
 
         StringBuilder prompt = new StringBuilder();
@@ -5549,8 +8096,9 @@ public class LLMPlayer extends ComputerPlayer {
         String situation = LLMGameSerializer.buildSituationSummary(game, getId());
         prompt.append("Board: ").append(situation).append("\n\n");
 
-        // Show available cards — compact list for large sets
-        prompt.append("=== AVAILABLE CARDS (").append(cards.size()).append(" total, ")
+        // Show available cards — compact list for large sets. The counts are the
+        // PRESENTED (filter-legal) choices, not the raw zone size.
+        prompt.append("=== AVAILABLE CARDS (").append(eligibleCards.size()).append(" total, ")
               .append(uniqueNames.size()).append(" unique names) ===\n");
         if (uniqueNames.size() <= 60) {
             for (String name : uniqueNames) {
@@ -5560,7 +8108,6 @@ public class LLMPlayer extends ComputerPlayer {
             // Very large set — just tell them they can name any card from their deck
             prompt.append("(Your entire deck is searchable — name any card from it)\n");
         }
-        boolean listShown = uniqueNames.size() <= 60;
 
         prompt.append("\nReply with EXACT card names, one per line or comma-separated.\n");
         prompt.append("Example").append(min == 1 ? "" : "s").append(": '")
@@ -5595,11 +8142,15 @@ public class LLMPlayer extends ComputerPlayer {
             }
         }
 
-        // Retry loop for fuzzy matching
+        // Retry loop for fuzzy matching. `unresolvedNames` records exhaustion of
+        // this bounded correction ladder with names still unrecognized — the
+        // model kept naming cards that are NOT available. It stays false for a
+        // legal "none" decline (chosenNames empty before/after a retry).
+        boolean unresolvedNames = false;
         for (int attempt = 0; attempt < 3 && !chosenNames.isEmpty(); attempt++) {
             boolean anyFailed = false;
             for (String name : new ArrayList<>(chosenNames)) {
-                Card matched = findCard(name, nameMap, cards);
+                Card matched = findCard(name, nameMap, eligibleCards);
                 if (matched != null) {
                     if (useCardAdd) {
                         ((TargetCard) target).add(matched.getId(), game);
@@ -5614,20 +8165,54 @@ public class LLMPlayer extends ComputerPlayer {
             }
 
             if (chosenNames.isEmpty()) return true;
-            if (attempt >= 2) break;
+            if (attempt >= 2) {
+                unresolvedNames = true;
+                break;
+            }
 
-            // Build retry prompt
+            // Build the correction prompt. The model cannot see the ORIGINAL
+            // prompt on a retry — only this text is sent — so the old "choose
+            // from the available cards listed above" pointed at nothing. Repeat
+            // the exact available list here (observed in one benchmark run, exchanges 6–11: a
+            // fetch answered with a card absent from the list, three times).
             StringBuilder retryPrompt = new StringBuilder();
-            retryPrompt.append("ERROR: The following card names were not recognized:\n");
+            // Distinguish "no such card in the searched zone" from "that card
+            // exists but the search's filter refuses it". The old single
+            // "not recognized" wording told a seat its legal-but-absent Plains
+            // was not a card name, which is how the witnessed seat drifted to
+            // the Mountain.
+            List<String> unknownNames = new ArrayList<>();
+            List<String> filteredNames = new ArrayList<>();
             for (String name : chosenNames) {
-                retryPrompt.append("  - \"").append(name).append("\"\n");
+                String lower = name.toLowerCase().trim();
+                if (!nameMap.containsKey(lower) && offFilterNames.contains(lower)) {
+                    filteredNames.add(name);
+                } else {
+                    unknownNames.add(name);
+                }
             }
-            retryPrompt.append("\nReply with ONLY the corrected card names, one per line.\n");
-            if (listShown) {
-                retryPrompt.append("Choose from the available cards listed above.");
-            } else {
-                retryPrompt.append("Your entire deck is searchable — name any card from it.");
+            if (!unknownNames.isEmpty()) {
+                retryPrompt.append("ERROR: The following card names were not recognized:\n");
+                for (String name : unknownNames) {
+                    retryPrompt.append("  - \"").append(name).append("\"\n");
+                }
             }
+            if (!filteredNames.isEmpty()) {
+                if (!unknownNames.isEmpty()) {
+                    retryPrompt.append("\n");
+                }
+                retryPrompt.append("ERROR: The following card names do not match this search's filter:\n");
+                for (String name : filteredNames) {
+                    retryPrompt.append("  - \"").append(name).append("\"\n");
+                }
+            }
+            retryPrompt.append("\n=== AVAILABLE CARDS (").append(eligibleCards.size())
+                    .append(" total, ").append(uniqueNames.size()).append(" unique names) ===\n");
+            for (String name : uniqueNames) {
+                retryPrompt.append(name).append("\n");
+            }
+            retryPrompt.append("\nReply with ONLY the corrected card names, one per line or comma-separated.\n");
+            retryPrompt.append("Choose from the AVAILABLE CARDS list above — exact names only.");
 
             if (config.isVerboseLogging())
                 logger.info("LLM large-target retry " + (attempt + 1));
@@ -5647,7 +8232,47 @@ public class LLMPlayer extends ComputerPlayer {
             }
         }
 
+        // A library search must not resolve EMPTY after the bounded corrections
+        // were exhausted on names that are not in the searched library. Base
+        // behaviour returned false, which the engine reads as "found nothing":
+        // Wooded Foothills was sacrificed, the library shuffled, no land entered
+        // play, and the game continued at zero lands. A legal "none" decline is
+        // untouched (unresolvedNames stays false). The seat forfeits with a REAL
+        // loss (llm_format_forfeit), never a silent empty resolution or a
+        // technical winner.
+        if (target.getTargets().isEmpty()
+                && unresolvedNames
+                && target.getZone() == Zone.LIBRARY) {
+            forfeitOnLibrarySearchExhaustion(game, sourceName, chosenNames);
+            return false;
+        }
+
         return target.isChosen(game) && !target.getTargets().isEmpty();
+    }
+
+    /**
+     * Observed in one benchmark run (exchanges 6–11):
+     * forfeit the seat when a library search exhausted its bounded card-name
+     * corrections while still naming cards that are not in the searched
+     * library. Base behaviour returned false and the engine treated it as a
+     * legal "found nothing": the fetchland was sacrificed, the library was
+     * shuffled and the turn continued with no land. That silent empty
+     * resolution is replaced by the engine's own concede unwind with
+     * {@link GameEndReason#LLM_FORMAT_FORFEIT} — the same real-loss shape as
+     * the yes/no format forfeit, so the opponent is the ordinary winner and no
+     * technical winner is picked. A legal "none" answer never reaches here.
+     */
+    private void forfeitOnLibrarySearchExhaustion(Game game, String sourceName,
+                                                  List<String> rejectedNames) {
+        String why = "LLM library search: no available card named after 3 attempts for '"
+                + sourceName + "' (rejected: " + String.join(", ", rejectedNames) + ")";
+        this.lastTerminalFailure = new IllegalStateException(why);
+        logger.fatal(why + " — " + getLogName() + " forfeits game " + game.getId());
+        addSelfLog(gameTurnStep(game) + ": LIBRARY SEARCH FORFEIT — " + why);
+        game.informPlayers(getLogName()
+                + " loses the game (LLM named no card available in the searched library).");
+        game.getState().setEndReason(GameEndReason.LLM_FORMAT_FORFEIT);
+        concede(game);
     }
 
     /**
@@ -5686,7 +8311,15 @@ public class LLMPlayer extends ComputerPlayer {
     private static final Pattern ATTACK_PATTERN =
             Pattern.compile("(\\d+)\\s*->\\s*(player|pw:(.+?))(?:,|$)", Pattern.CASE_INSENSITIVE);
     private static final Pattern BLOCK_PATTERN =
-            Pattern.compile("(\\d+)\\s*->\\s*(\\d+)(?:,|$)");
+            Pattern.compile("(\\d+)\\s*->\\s*(\\d+)\\s*(?:,|$)");
+
+    /**
+     * Bounded semantic re-asks for a block declaration that parses but contains
+     * illegal pairs (out-of-range index, tapped blocker, cannot block — e.g. a
+     * ground creature declared on a flyer). One correction; a seat that repeats an
+     * illegal declaration forfeits rather than silently declaring a subset.
+     */
+    private static final int MAX_BLOCK_LEGALITY_CORRECTIONS = 1;
 
     @Override
     public void selectAttackers(Game game, UUID attackingPlayerId) {
@@ -5720,7 +8353,20 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM ATTACKERS PROMPT ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt, "Declare attackers", "attackers", ATTACKERS_VALIDATOR, true);
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt, "Declare attackers", "attackers", ATTACKERS_VALIDATOR, true);
+        } catch (RuntimeException e) {
+            // Attack declaration runs from DeclareAttackersStep.beginStep,
+            // outside the priority loop — an escaping ladder throw reaches
+            // GameController.endGameWithError → endWithTechnicalWinner, i.e. a
+            // winner by life (the measured shape). The seat
+            // forfeits with LLM_FAILURE instead. Parse errors below still throw.
+            if (!forfeitIfLadderExhausted(game, e, "selectAttackers")) {
+                throw e;
+            }
+            return;
+        }
 
         // First line only — chatAndRecord accepts first-line-valid answers
         // (passesValidation), so trailing reasoning must not leak attack
@@ -5745,6 +8391,12 @@ public class LLMPlayer extends ComputerPlayer {
         // Parse "all" — attack with all available creatures at the primary opponent
         if (answer.equalsIgnoreCase("all")) {
             int declared = 0;
+            // Collect the names IN the declaration loop: declareAttacker taps each
+            // attacker, so re-filtering availableAttackers with canAttack afterwards
+            // returned an empty list and logged "Attacked with N creatures ()"
+            // (12 real lines across 5 game logs). The explicit path
+            // below already logs names captured at declaration time.
+            List<String> declaredNames = new ArrayList<>();
             UUID primaryOpponent = opponents.get(0);
             for (Permanent attacker : availableAttackers) {
                 if (attacker.isTapped() || (attacker.hasSummoningSickness() && attacker.isCreature(game)))
@@ -5752,11 +8404,11 @@ public class LLMPlayer extends ComputerPlayer {
                 if (attacker.canAttack(primaryOpponent, game)) {
                     declareAttacker(attacker.getId(), primaryOpponent, game, false);
                     declared++;
+                    declaredNames.add(attacker.getName());
                 }
             }
             addSelfLog(gameTurnStep(game) + ": Attacked with " + declared + " creature" + (declared != 1 ? "s" : "") +
-                (declared > 0 ? " (" + availableAttackers.stream().filter(a -> a.canAttack(primaryOpponent, game))
-                        .map(Permanent::getName).limit(5).collect(Collectors.joining(" | ")) + ")" : ""));
+                (declared > 0 ? " (" + String.join(" | ", declaredNames) + ")" : ""));
             if (config.isVerboseLogging()) {
                 long elapsed = System.currentTimeMillis() - startMs;
                 logger.info("LLM combat (attackers): declared " + declared + " (all) in " + elapsed + "ms");
@@ -5879,7 +8531,19 @@ public class LLMPlayer extends ComputerPlayer {
         if (config.isVerboseLogging())
             logger.info("=== LLM BLOCKERS PROMPT ===\n" + prompt + "\n=== END ===");
 
-        LLMResponse resp = chatAndRecord(game, prompt, "Declare blockers", "blockers", BLOCKERS_VALIDATOR, true);
+        LLMResponse resp;
+        try {
+            resp = chatAndRecord(game, prompt, "Declare blockers", "blockers", BLOCKERS_VALIDATOR, true);
+        } catch (RuntimeException e) {
+            // Combat declaration has no legal "pass" and no re-prompt. An
+            // exhausted empty-answer ladder (or a dead client-key seat) forfeits
+            // here instead of throwing into the combat step's auto-restore /
+            // endWithTechnicalWinner. Parse errors below still throw (Fail Fast).
+            if (!forfeitIfLadderExhausted(game, e, "selectBlockers")) {
+                throw e;
+            }
+            return;
+        }
 
         // First line only — chatAndRecord accepts first-line-valid answers
         // (passesValidation), so trailing reasoning must not leak block
@@ -5901,41 +8565,74 @@ public class LLMPlayer extends ComputerPlayer {
             return;
         }
 
-        // Parse block declarations: blocker_idx->attacker_idx
-        Map<Integer, List<Integer>> blocks = new LinkedHashMap<>();
-
-        // Try the explicit pattern first
-        Matcher m = BLOCK_PATTERN.matcher(answer);
-        while (m.find()) {
-            int blockerIdx = Integer.parseInt(m.group(1));
-            int attackerIdx = Integer.parseInt(m.group(2));
-            blocks.computeIfAbsent(attackerIdx, k -> new ArrayList<>()).add(blockerIdx);
-        }
-
-        if (blocks.isEmpty()) {
+        // Parse block declarations: blocker_idx->attacker_idx (0-based pairs).
+        List<int[]> pairs = parseBlockPairs(answer);
+        if (pairs.isEmpty()) {
             // Fail Fast: the raw answer was not "none"/empty, so the LLM
             // produced something we cannot parse. Crash rather than silently
             // declaring no blocks and hiding the bug.
             throw new RuntimeException("selectBlockers: could not parse LLM answer as block declaration: '" + answer + "'");
         }
 
-        // Resolve blocks
-        int declared = 0;
-        for (Map.Entry<Integer, List<Integer>> entry : blocks.entrySet()) {
-            int attackerIdx = entry.getKey() - 1;
-            if (attackerIdx < 0 || attackerIdx >= attackers.size()) continue;
-            Permanent attacker = attackers.get(attackerIdx);
-
-            for (int blockerNum : entry.getValue()) {
-                int blockerIdx = blockerNum - 1;
-                if (blockerIdx < 0 || blockerIdx >= availableBlockers.size()) continue;
-                Permanent blocker = availableBlockers.get(blockerIdx);
-
-                if (!blocker.isTapped() && blocker.canBlock(attacker.getId(), game)) {
-                    declareBlocker(defendingPlayerId, blocker.getId(), attacker.getId(), game, false);
-                    declared++;
-                }
+        // Semantic validation (one reproduced game: two flying Drone Tokens attacked, the
+        // model declared ground creatures on them, and the old `continue` loop
+        // silently declared nothing — the transcript recorded "Drone Token (1/1)
+        // unblocked" with no error). Every declared pair is checked for index
+        // bounds, tapped, and canBlock; an illegal pair re-asks with the exact
+        // pairs (bounded), and a seat that cannot produce a legal declaration
+        // forfeits loudly instead of having a partial block chosen for it.
+        for (int correction = 0; ; correction++) {
+            List<String> illegal = describeIllegalBlockPairs(pairs, attackers, availableBlockers, game);
+            if (illegal.isEmpty()) break;
+            if (correction >= MAX_BLOCK_LEGALITY_CORRECTIONS) {
+                String reason = "selectBlockers: LLM declared illegal blocks after "
+                        + MAX_BLOCK_LEGALITY_CORRECTIONS + " correction(s): "
+                        + String.join("; ", illegal) + " (last answer: '" + answer + "')";
+                logger.error(reason);
+                // Combat declaration has no legal "pass" and a declared pair is
+                // never dropped: the seat forfeits through the engine's ordinary
+                // concede unwind (LLM_FAILURE, opponent wins) rather than let the
+                // combat step auto-restore or award a technical winner.
+                concedeOnTerminalFailure(game, new IllegalStateException(reason), "selectBlockers");
+                return;
             }
+            String correctionPrompt = blockLegalityCorrectionPrompt(prompt, answer, illegal,
+                    correction + 1, MAX_BLOCK_LEGALITY_CORRECTIONS);
+            if (config.isVerboseLogging())
+                logger.info("=== LLM BLOCK LEGALITY CORRECTION ===\n" + correctionPrompt + "\n=== END ===");
+            try {
+                resp = chatAndRecord(game, correctionPrompt,
+                        "Retry of the blockers decision — the previous answer declared illegal blocks ("
+                                + String.join("; ", illegal) + ").",
+                        "blockers-legality", BLOCKERS_VALIDATOR, true);
+            } catch (RuntimeException e) {
+                if (!forfeitIfLadderExhausted(game, e, "selectBlockers legality correction")) {
+                    throw e;
+                }
+                return;
+            }
+            answer = stripDecisionPrefix(firstLineOf(resp.answer));
+            if (config.isVerboseLogging())
+                logger.info("LLM block decision (legality correction " + (correction + 1) + "): '" + answer + "'");
+            if (answer.equalsIgnoreCase("none") || answer.isEmpty()) {
+                addSelfLog(gameTurnStep(game) + ": No blocks");
+                return;
+            }
+            pairs = parseBlockPairs(answer);
+            if (pairs.isEmpty()) {
+                throw new RuntimeException("selectBlockers: could not parse LLM answer as block declaration"
+                        + " after legality correction: '" + answer + "'");
+            }
+        }
+
+        // Every pair passed validation — declare the declaration exactly as the
+        // model chose it. No partial declaration is possible from an illegal answer.
+        int declared = 0;
+        for (int[] pair : pairs) {
+            Permanent attacker = attackers.get(pair[1]);
+            Permanent blocker = availableBlockers.get(pair[0]);
+            declareBlocker(defendingPlayerId, blocker.getId(), attacker.getId(), game, false);
+            declared++;
         }
 
         addSelfLog(gameTurnStep(game) + ": Blocked with " + declared + " creature" + (declared != 1 ? "s" : ""));
@@ -5944,6 +8641,91 @@ public class LLMPlayer extends ComputerPlayer {
             long elapsed = System.currentTimeMillis() - startMs;
             logger.info("LLM combat (blockers): declared " + declared + " in " + elapsed + "ms");
         }
+    }
+
+    /**
+     * Parse a syntactically valid block declaration into 0-based
+     * {@code {blockerIndex, attackerIndex}} pairs, preserving declaration order.
+     */
+    private static List<int[]> parseBlockPairs(String answer) {
+        List<int[]> pairs = new ArrayList<>();
+        Matcher m = BLOCK_PATTERN.matcher(answer);
+        while (m.find()) {
+            pairs.add(new int[]{Integer.parseInt(m.group(1)) - 1,
+                    Integer.parseInt(m.group(2)) - 1});
+        }
+        return pairs;
+    }
+
+    /**
+     * One human-readable line per declared pair the engine would refuse; empty when
+     * every pair is legal. These are the same gates {@code PlayerImpl.declareBlocker}
+     * applies — a pair failing one would have been silently dropped by the old
+     * {@code continue} loop (bounds) or by {@code declareBlocker} itself (tapped /
+     * canBlock).
+     */
+    private static List<String> describeIllegalBlockPairs(List<int[]> pairs,
+                                                          List<Permanent> attackers,
+                                                          List<Permanent> availableBlockers,
+                                                          Game game) {
+        List<String> illegal = new ArrayList<>();
+        for (int[] pair : pairs) {
+            int blockerIdx = pair[0];
+            int attackerIdx = pair[1];
+            String pairText = (blockerIdx + 1) + "->" + (attackerIdx + 1);
+            if (attackerIdx < 0 || attackerIdx >= attackers.size()) {
+                illegal.add(pairText + ": attacker index " + (attackerIdx + 1)
+                        + " is out of range (the list has " + attackers.size() + ")");
+                continue;
+            }
+            if (blockerIdx < 0 || blockerIdx >= availableBlockers.size()) {
+                illegal.add(pairText + ": blocker index " + (blockerIdx + 1)
+                        + " is out of range (the list has " + availableBlockers.size() + ")");
+                continue;
+            }
+            Permanent blocker = availableBlockers.get(blockerIdx);
+            Permanent attacker = attackers.get(attackerIdx);
+            if (blocker.isTapped()) {
+                illegal.add(pairText + ": " + blocker.getName() + " is tapped");
+                continue;
+            }
+            if (!blocker.canBlock(attacker.getId(), game)) {
+                illegal.add(pairText + ": " + blocker.getName() + " cannot block "
+                        + attacker.getName()
+                        + " (flying/reach or another blocking restriction applies)");
+            }
+        }
+        return illegal;
+    }
+
+    /**
+     * Correction prompt for a declaration whose pairs are semantically illegal.
+     * Re-attaches the original decision prompt verbatim (the same contract the
+     * format-correction prompt uses): the model needs the numbered attacker and
+     * blocker lists to choose a legal pair, and a bare "that was illegal" invites a
+     * guess.
+     */
+    private static String blockLegalityCorrectionPrompt(String originalPrompt, String previousAnswer,
+                                                         List<String> illegal, int correction,
+                                                         int maxCorrections) {
+        StringBuilder sb = new StringBuilder();
+        if (originalPrompt != null && !originalPrompt.trim().isEmpty()) {
+            sb.append("=== ORIGINAL DECISION PROMPT ===\n")
+                    .append(originalPrompt)
+                    .append("\n=== END ORIGINAL DECISION PROMPT ===\n\n");
+        }
+        sb.append("Your previous answer was: \"").append(previousAnswer).append("\"\n");
+        sb.append("These declared blocks are ILLEGAL:\n");
+        for (String line : illegal) {
+            sb.append("- ").append(line).append("\n");
+        }
+        sb.append("Every pair must use a listed blocker index and a listed attacker index; the blocker must be "
+                + "untapped and must legally be able to block that attacker (a creature without flying or reach "
+                + "cannot block a flying attacker).\n");
+        sb.append("Answer again with the COMPLETE corrected declaration on ONE line — \"none\" or entries like "
+                + "\"1->2\". Do not repeat an illegal pair.\n");
+        sb.append("This is correction ").append(correction).append(" of ").append(maxCorrections).append(".");
+        return sb.toString();
     }
 
     /**
@@ -6204,6 +8986,9 @@ public class LLMPlayer extends ComputerPlayer {
             + "\n"
             + "If no changes are justified, reply NONE.";
 
+    /** Correction re-prompts allowed for an illegal post-sideboard deck, then the match ends. */
+    private static final int SIDEBOARD_CORRECTIONS = 2;
+
     private static final String REVISED_STRATEGY_SYSTEM_PROMPT =
             "You are an expert Magic: The Gathering player revising your strategy between games of a match.\n"
             + "\n"
@@ -6236,6 +9021,15 @@ public class LLMPlayer extends ComputerPlayer {
         // tournament layer) is not mutated in place.
         Deck workingDeck = deck.copy();
 
+        // Baseline for the sideboard-size contract. The prompt promises the SAME
+        // number of mainboard cards and each card IN costs one OUT; constructed
+        // also requires >= 60 maindeck / <= 15 sideboard. Keep an untouched copy
+        // so a rejected answer can be re-prompted from the registered deck
+        // instead of stacking a second set of swaps on the first.
+        final int registeredMaindeckSize = workingDeck.getMaindeckCards().size();
+        final int registeredSideboardSize = workingDeck.getSideboard().size();
+        final Deck registeredDeck = workingDeck.copy();
+
         // Reinitialize transcript for the sideboarding phase — won/lostForced/quit
         // closed the game-N transcript, but sideboard() calls client.chat() which
         // writes to the transcript. Without this, writeTranscript throws
@@ -6250,10 +9044,22 @@ public class LLMPlayer extends ComputerPlayer {
         String sideboardAnswer = null;
         String sideboardThinking = null;
         boolean sideboardNoChanges = false;
+        // Set when an answer produced an illegal deck: the rejected answers and
+        // their violations ride into the sideboard summary for auditability.
+        List<String> rejectedSideboardAnswers = new ArrayList<>();
+        List<String> rejectedSideboardViolations = new ArrayList<>();
+
+        // One budget for the whole sideboard phase: the main sideboard chat, its
+        // correction re-prompts and the revised-strategy chat share it, so a
+        // bridge that keeps refusing delivery can never hold the match-end path
+        // longer than the configured total (90 s in production).
+        SideboardDeliveryRecovery deliveryRecovery = new SideboardDeliveryRecovery(
+                sideboardDeliveryBudgetMillis, sideboardDeliveryBackoffMillis);
 
         try {
             String prompt = LLMGameSerializer.buildSideboardPrompt(
-                    game, this.getId(), workingDeck, match, this.getName(), matchReview);
+                    game, this.getId(), workingDeck, match, this.getName(),
+                    matchReview, matchReviewGameId);
 
             if (config.isVerboseLogging()) {
                 logger.info("=== LLM SIDEBOARDING ===");
@@ -6262,7 +9068,11 @@ public class LLMPlayer extends ComputerPlayer {
                 logger.info("=== END SIDEBOARD PROMPT ===");
             }
 
-            LLMResponse resp = client.chat(SIDEBOARD_SYSTEM_PROMPT, prompt);
+            // Every attempt starts from the registered deck: an UNDELIVERED
+            // prompt never reached the model, so a re-attempt must not inherit a
+            // deck an earlier answer already mutated.
+            workingDeck = registeredDeck.copy();
+            LLMResponse resp = sideboardChat(deliveryRecovery, SIDEBOARD_SYSTEM_PROMPT, prompt);
 
             if (resp != null && resp.answer != null && !resp.answer.trim().isEmpty()) {
                 String answer = resp.answer.trim();
@@ -6278,13 +9088,61 @@ public class LLMPlayer extends ComputerPlayer {
                 // trailing punctuation) when there is no IN: section
                 // anywhere; anything else goes to the IN:/OUT: parser,
                 // which Fail-Fasts on missing sections.
-                String noneStripped = firstLineOf(answer).toUpperCase()
-                        .replaceAll("[.!\\s]+$", "");
-                boolean noChanges = noneStripped.equals("NONE")
-                        && !answer.toUpperCase().contains("IN:");
+                boolean noChanges = isNoSideboardChanges(answer);
                 sideboardNoChanges = noChanges;
                 if (!noChanges) {
                     applySideboardChanges(workingDeck, answer);
+                    String violation = sideboardSizeViolation(workingDeck,
+                            registeredMaindeckSize, registeredSideboardSize);
+                    int correction = 0;
+                    while (violation != null && correction < SIDEBOARD_CORRECTIONS) {
+                        correction++;
+                        rejectedSideboardAnswers.add(answer);
+                        rejectedSideboardViolations.add(violation);
+                        logger.warn("Sideboard answer rejected: " + violation
+                                + " — correction " + correction + "/" + SIDEBOARD_CORRECTIONS
+                                + ", re-prompting with the exact counts. Answer: '"
+                                + answer + "'");
+                        // Rebuild from the registered deck: the rejected answer already
+                        // mutated workingDeck.
+                        workingDeck = registeredDeck.copy();
+                        LLMResponse retry = sideboardChat(deliveryRecovery,
+                                SIDEBOARD_SYSTEM_PROMPT,
+                                buildSideboardCorrectionPrompt(prompt, answer, violation,
+                                        registeredMaindeckSize, registeredSideboardSize,
+                                        correction, SIDEBOARD_CORRECTIONS));
+                        if (retry == null || retry.answer == null || retry.answer.trim().isEmpty()) {
+                            throw new IllegalStateException("Sideboard correction "
+                                    + correction + "/" + SIDEBOARD_CORRECTIONS
+                                    + " produced no answer after an illegal deck ("
+                                    + violation + "); refusing to submit an illegal deck");
+                        }
+                        answer = retry.answer.trim();
+                        // The summary and the post-game artifact describe the
+                        // answer that was actually applied.
+                        sideboardAnswer = answer;
+                        sideboardThinking = retry.thinking;
+                        if (config.isVerboseLogging()) {
+                            logger.info("Sideboard correction response: " + answer);
+                        }
+                        boolean retryNoChanges = isNoSideboardChanges(answer);
+                        sideboardNoChanges = retryNoChanges;
+                        if (retryNoChanges) {
+                            violation = null;
+                            break;
+                        }
+                        applySideboardChanges(workingDeck, answer);
+                        violation = sideboardSizeViolation(workingDeck,
+                                registeredMaindeckSize, registeredSideboardSize);
+                    }
+                    if (violation != null) {
+                        rejectedSideboardAnswers.add(answer);
+                        rejectedSideboardViolations.add(violation);
+                        throw new IllegalStateException("Sideboard corrections exhausted after "
+                                + SIDEBOARD_CORRECTIONS + " re-prompts; still produced an ILLEGAL deck ("
+                                + violation + "); refusing to submit. Last answer: '"
+                                + answer + "'");
+                    }
                 } else if (config.isVerboseLogging()) {
                     logger.info("LLM chose no sideboard changes");
                 }
@@ -6332,6 +9190,12 @@ public class LLMPlayer extends ComputerPlayer {
         }
 
         sideboardOutput.append("--- APPLIED CHANGES ---\n");
+        for (int i = 0; i < rejectedSideboardAnswers.size(); i++) {
+            sideboardOutput.append("--- REJECTED ANSWER ").append(i + 1)
+                    .append(" (ILLEGAL DECK) ---\n");
+            sideboardOutput.append(rejectedSideboardViolations.get(i)).append("\n");
+            sideboardOutput.append(rejectedSideboardAnswers.get(i)).append("\n\n");
+        }
         if (sideboardAnswer == null) {
             sideboardOutput.append("No sideboard changes (no response).\n");
         } else if (sideboardNoChanges) {
@@ -6343,10 +9207,19 @@ public class LLMPlayer extends ComputerPlayer {
             int inIdx = upper.indexOf("IN:");
             int outIdx = upper.indexOf("OUT:", inIdx >= 0 ? inIdx : 0);
             if (inIdx >= 0 && outIdx >= 0) {
+                // Same deck-legal names as applySideboardChanges: the summary
+                // must render a multi-card line the way the seat applied it.
+                Set<String> deckLegalNames = new HashSet<>();
+                for (Card card : workingDeck.getCards()) {
+                    deckLegalNames.add(card.getName());
+                }
+                for (Card card : workingDeck.getSideboard()) {
+                    deckLegalNames.add(card.getName());
+                }
                 List<String> cardsIn = LLMAnswerParser.parseCardList(
-                        sideboardAnswer.substring(inIdx + 3, outIdx).trim());
+                        sideboardAnswer.substring(inIdx + 3, outIdx).trim(), deckLegalNames);
                 List<String> cardsOut = LLMAnswerParser.parseCardList(
-                        sideboardAnswer.substring(outIdx + 4).trim());
+                        sideboardAnswer.substring(outIdx + 4).trim(), deckLegalNames);
                 sideboardOutput.append("IN:  ").append(cardsIn).append("\n");
                 sideboardOutput.append("OUT: ").append(cardsOut).append("\n");
             } else {
@@ -6364,7 +9237,7 @@ public class LLMPlayer extends ComputerPlayer {
         // like the main chat did pre-fix, wedging the table in SIDEBOARDING. Same
         // terminal handling — quit the match instead of escaping.
         try {
-            generateRevisedStrategy(workingDeck, game);
+            generateRevisedStrategy(workingDeck, game, deliveryRecovery);
         } catch (Throwable t) {
             endMatchAfterSideboardFailure(match, deck, t);
             return;
@@ -6372,6 +9245,153 @@ public class LLMPlayer extends ComputerPlayer {
 
         // Always submit, whether or not changes were made
         match.submitDeck(playerId, workingDeck);
+    }
+
+    /**
+     * Bridge failure shapes that prove the prompt was never DELIVERED to the
+     * seat: {@code LLMBridgeRegistry.request} raises the first when the
+     * transport reports {@code deliver() == false} (no browser session for the
+     * seat), and {@code LLMClient.sendViaBridge} wraps it — plus "bridge
+     * transport not registered" — into the second.
+     */
+    private static final String NO_BROWSER_SESSION = "No browser session for LLM seat";
+    private static final String BRIDGE_UNAVAILABLE = "LLM bridge unavailable:";
+
+    /**
+     * Classifies a sideboard-phase failure as UNDELIVERED, returning the
+     * message that proves the transport could not hand the prompt to the seat
+     * (null when the failure is anything else).
+     *
+     * <p>Deliberately narrow. A browser TIMEOUT ({@code TimeoutException}) is a
+     * prompt that DID reach the seat and went unanswered — the existing
+     * client-key policy makes its first occurrence terminal — and a
+     * {@code BrowserCallException} is a delivered prompt the provider rejected
+     * (retryable or not). Both must keep today's immediate-terminal behavior.
+     * Since the outer {@code RuntimeException} raised by {@code LLMClient.chat}
+     * ("LLM API call failed: …") carries the bridge text, the whole chain is
+     * scanned for those two types BEFORE a message match is accepted, so a
+     * timeout can never be reclassified by a wrapper's message.
+     *
+     * <p>Message matching (not a type test) because the registry raises a plain
+     * {@code IllegalStateException} across the Mage.Common module boundary; the
+     * same strings are pinned by {@link #isTerminalSeatFailure}.
+     */
+    private static String undeliveredPromptDetail(Throwable t) {
+        String detail = null;
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.util.concurrent.TimeoutException
+                    || cur instanceof mage.interfaces.LLMBridgeRegistry.BrowserCallException) {
+                return null;
+            }
+            if (detail == null) {
+                String m = cur.getMessage();
+                if (m != null && (m.contains(NO_BROWSER_SESSION)
+                        || m.contains(BRIDGE_UNAVAILABLE))) {
+                    detail = m;
+                }
+            }
+            // Guard against (illegal) self-referential cause chains.
+            if (cur.getCause() == cur) break;
+        }
+        return detail;
+    }
+
+    /**
+     * One sideboard-phase LLM chat with a bounded recovery for an UNDELIVERED
+     * prompt.
+     *
+     * <p>An undelivered prompt was never seen by the model, so re-sending the
+     * SAME request cannot double-submit a decision; a browser relink can restore
+     * the session without forfeiting the match for both seats. Re-attempts are
+     * capped by {@link SideboardDeliveryRecovery}: the pinned 2/4/8/16/30/30 s
+     * ladder inside a 90 s phase budget. A wait that
+     * would exceed the remaining budget is not served — the original failure is
+     * then rethrown unchanged to {@code endMatchAfterSideboardFailure}, so a
+     * persistent outage still ends the match cleanly with the real message.
+     *
+     * <p>Every other failure (timeout, provider error, illegal-deck answer)
+     * propagates immediately: this method adds no retry the engine did not
+     * already have for delivered prompts.
+     */
+    private LLMResponse sideboardChat(SideboardDeliveryRecovery recovery,
+                                      String systemPrompt, String userPrompt) {
+        int attempt = 1;
+        while (true) {
+            try {
+                LLMResponse resp = client.chat(systemPrompt, userPrompt);
+                if (attempt > 1) {
+                    logger.info("LLM sideboard prompt delivered on attempt " + attempt
+                            + " after " + (attempt - 1)
+                            + " undelivered attempt(s) — match continues");
+                }
+                return resp;
+            } catch (Throwable t) {
+                String detail = undeliveredPromptDetail(t);
+                if (detail == null) {
+                    throw t;   // delivered-but-unanswered / provider failure: today's path
+                }
+                long wait = recovery.nextWaitMillis();
+                long remaining = recovery.remainingMillis();
+                if (wait < 0L || wait > remaining) {
+                    // Ladder or budget exhausted: today's terminal path, the
+                    // original throwable (and its message) intact.
+                    throw t;
+                }
+                recovery.recordWait();
+                logger.warn("LLM sideboard prompt was NOT delivered to the seat on attempt "
+                        + attempt + ": " + detail + " — waiting " + wait + " ms, then re-sending"
+                        + " the same prompt as attempt " + (attempt + 1) + " ("
+                        + remaining + " ms of the " + recovery.budgetMillis + " ms budget left)");
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw t;   // interrupted: never extend the match-end path
+                }
+                attempt++;
+            }
+        }
+    }
+
+    /**
+     * Per-sideboard-phase budget for re-attempts of UNDELIVERED prompts. One
+     * instance is created per {@code sideboard()} call, so the main chat, its
+     * correction re-prompts and the revised-strategy chat share one deadline:
+     * the phase can never wait longer than the configured total, no matter how
+     * many of its chats fail delivery.
+     */
+    private static final class SideboardDeliveryRecovery {
+        private final long budgetMillis;
+        private final long[] backoffMillis;
+        private final long deadlineNanos;
+        private int waitsServed;
+
+        SideboardDeliveryRecovery(long budgetMillis, long[] backoffMillis) {
+            this.budgetMillis = Math.max(0L, budgetMillis);
+            this.backoffMillis = backoffMillis == null || backoffMillis.length == 0
+                    ? new long[]{0L} : backoffMillis.clone();
+            this.deadlineNanos = System.nanoTime()
+                    + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(this.budgetMillis);
+        }
+
+        /** Milliseconds left in the phase budget (never negative). */
+        long remainingMillis() {
+            long left = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                    deadlineNanos - System.nanoTime());
+            return left < 0L ? 0L : left;
+        }
+
+        /** Wait before the next re-attempt, or -1 when the ladder is exhausted. */
+        long nextWaitMillis() {
+            if (waitsServed >= backoffMillis.length) {
+                return -1L;
+            }
+            return Math.max(0L, backoffMillis[waitsServed]);
+        }
+
+        void recordWait() {
+            waitsServed++;
+        }
     }
 
     /**
@@ -6408,18 +9428,26 @@ public class LLMPlayer extends ComputerPlayer {
      * deck configuration and lessons learned from the previous game.
      * This will be injected into the system prompt for game 2+ instead of a
      * fresh deck assessment.
+     *
+     * <p>Runs on the match-end path like the sideboard chat, so it gets the same
+     * bounded recovery for an UNDELIVERED prompt: a bridge that cannot deliver
+     * must not forfeit the match the sideboard chat just recovered. The
+     * phase-wide {@code recovery} budget is shared, so the two chats together
+     * stay inside the single 90 s allowance.
      */
-    private void generateRevisedStrategy(Deck deck, Game game) {
+    private void generateRevisedStrategy(Deck deck, Game game,
+                                         SideboardDeliveryRecovery recovery) {
         try {
             StringBuilder prompt = new StringBuilder();
             prompt.append("=== REVISED GAMEPLAN FOR NEXT GAME ===\n\n");
 
             prompt.append("You just finished a game and sideboarded. Here's what you know:\n\n");
 
-            // Previous game review
+            // Previous game review — labelled with its source game so a review
+            // carried over from an earlier game cannot pose as this game's.
             if (matchReview != null) {
-                prompt.append("=== YOUR REVIEW OF THE LAST GAME ===\n");
-                prompt.append(matchReview).append("\n\n");
+                prompt.append(LLMGameSerializer.formatMatchReviewSection(
+                        matchReview, matchReviewGameId, game.getId()));
             }
 
             // Updated decklist (post-board) — grouped like the other decklists
@@ -6439,7 +9467,8 @@ public class LLMPlayer extends ComputerPlayer {
             prompt.append("key synergies to assemble, and how to approach this specific matchup.\n\n");
             prompt.append("Write ONLY the revised gameplan. No markdown, no preamble.\n");
 
-            LLMResponse resp = client.chat(REVISED_STRATEGY_SYSTEM_PROMPT, prompt.toString());
+            LLMResponse resp = sideboardChat(recovery, REVISED_STRATEGY_SYSTEM_PROMPT,
+                    prompt.toString());
 
             if (resp != null && resp.answer != null && !resp.answer.trim().isEmpty()) {
                 revisedStrategy = resp.answer.trim();
@@ -6461,6 +9490,70 @@ public class LLMPlayer extends ComputerPlayer {
         } catch (Throwable t) {
             throw new RuntimeException("Failed to generate revised strategy: " + t.getMessage(), t);
         }
+    }
+
+    /**
+     * True when the answer declines sideboard changes: NONE on the first line
+     * (trailing punctuation tolerated) and no IN: section anywhere. Shared by
+     * the first answer and the single correction re-prompt.
+     */
+    private static boolean isNoSideboardChanges(String answer) {
+        String noneStripped = firstLineOf(answer).toUpperCase()
+                .replaceAll("[.!\\s]+$", "");
+        return noneStripped.equals("NONE") && !answer.toUpperCase().contains("IN:");
+    }
+
+    /**
+     * Post-sideboard size contract, checked before {@code submitDeck}. The
+     * prompt requires the SAME number of mainboard cards with one card OUT per
+     * card IN; constructed also requires at least 60 maindeck and at most 15
+     * sideboard. Returns null when the deck is legal, otherwise a message with
+     * the observed and required counts (used both for the one correction
+     * re-prompt and for the terminal failure).
+     */
+    private static String sideboardSizeViolation(Deck deck, int expectedMaindeck,
+                                                 int expectedSideboard) {
+        int maindeck = deck.getMaindeckCards().size();
+        int sideboard = deck.getSideboard().size();
+        if (maindeck != expectedMaindeck || sideboard != expectedSideboard) {
+            return maindeck + " maindeck cards / " + sideboard + " sideboard cards (expected "
+                    + expectedMaindeck + " / " + expectedSideboard + ")";
+        }
+        // The 60/15 limits are constructed-format rules. A limited deck registers
+        // fewer than 60 maindeck cards and its "sideboard" is the remaining pool,
+        // so only the same-size contract applies there.
+        if (expectedMaindeck >= 60 && sideboard > 15) {
+            return maindeck + " maindeck cards / " + sideboard + " sideboard cards"
+                    + " (constructed requires at least 60 maindeck and at most 15 sideboard)";
+        }
+        return null;
+    }
+
+    /**
+     * Sideboard prompt after an answer produced an illegal deck. Keeps the full
+     * original prompt so the model still has the decklist it must name cards
+     * from, restates the exact observed and required counts, and asks for a
+     * corrected IN:/OUT: answer. Called up to {@link #SIDEBOARD_CORRECTIONS}
+     * times.
+     */
+    private static String buildSideboardCorrectionPrompt(String originalPrompt, String rejectedAnswer,
+                                                          String violation, int expectedMaindeck,
+                                                          int expectedSideboard, int correction,
+                                                          int maxCorrections) {
+        return originalPrompt
+                + "\n=== CORRECTION REQUIRED — ILLEGAL DECK (correction " + correction
+                + " of " + maxCorrections + ") ===\n"
+                + "Your previous answer produced an ILLEGAL deck: " + violation + ".\n"
+                + "You MUST keep exactly " + expectedMaindeck + " maindeck cards and "
+                + expectedSideboard + " sideboard cards: each card brought IN requires\n"
+                + "exactly one card moved OUT.\n"
+                + "\n"
+                + "Your previous answer was:\n"
+                + rejectedAnswer + "\n"
+                + "\n"
+                + "Reply again in the same IN:/OUT: format, with exactly "
+                + expectedMaindeck + " maindeck / " + expectedSideboard + " sideboard cards.\n"
+                + "If you cannot produce a legal swap, answer NONE on a line by itself.\n";
     }
 
     /**
@@ -6489,11 +9582,33 @@ public class LLMPlayer extends ComputerPlayer {
         // line can become a card name (a markdown-formatted sideboard plan used
         // to yield "**", "IN:" and "- Pyroblast" as card names, so every entry
         // failed to resolve — 14/16 WARN lines for one seat in one step).
-        String inSection = response.substring(inIdx + 3, outIdx).trim();
-        String outSection = response.substring(outIdx + 4).trim();
+        //
+        // Each section is also cut at a trailer line ("Reasoning: …",
+        // "Explanation: …", "Note:/Notes: …") BEFORE parsing: the OUT section
+        // runs to the end of the answer, so a closing explanation would otherwise
+        // become one giant card name and be reported as an unresolved token.
+        String inSection = LLMAnswerParser.cutAtTrailer(
+                response.substring(inIdx + 3, outIdx)).trim();
+        String outSection = LLMAnswerParser.cutAtTrailer(
+                response.substring(outIdx + 4)).trim();
 
-        List<String> cardsIn = LLMAnswerParser.parseCardList(inSection);
-        List<String> cardsOut = LLMAnswerParser.parseCardList(outSection);
+        // Multi-card sideboard contract: an answer line that holds several cards
+        // must be split into separate entries, and the only names the split may
+        // match are the ones legal for THIS deck — its maindeck and sideboard.
+        // The sets are taken before the parse because the IN/OUT loops below
+        // mutate them in place.
+        Set<Card> maindeck = deck.getCards();
+        Set<Card> sideboard = deck.getSideboard();
+        Set<String> deckLegalNames = new HashSet<>();
+        for (Card card : maindeck) {
+            deckLegalNames.add(card.getName());
+        }
+        for (Card card : sideboard) {
+            deckLegalNames.add(card.getName());
+        }
+
+        List<String> cardsIn = LLMAnswerParser.parseCardList(inSection, deckLegalNames);
+        List<String> cardsOut = LLMAnswerParser.parseCardList(outSection, deckLegalNames);
 
         if (cardsIn.isEmpty() && cardsOut.isEmpty()) {
             if (config.isVerboseLogging())
@@ -6505,9 +9620,6 @@ public class LLMPlayer extends ComputerPlayer {
             logger.info("Sideboard IN:  " + cardsIn);
             logger.info("Sideboard OUT: " + cardsOut);
         }
-
-        Set<Card> maindeck = deck.getCards();
-        Set<Card> sideboard = deck.getSideboard();
 
         // One aggregate WARN for a partial plan instead of one per token: the
         // raw answer rides along so the unmatched names are diagnosable from
@@ -6708,11 +9820,16 @@ public class LLMPlayer extends ComputerPlayer {
         final String model;
         final String modelShort;
         final String winnerDescription;   // getWinnerDescription() at game end
+        final String endReason;           // GameEndReason value at capture; never null
+        final boolean selfWon;
+        final boolean selfLost;
         final int turnNum;
         final int selfLife;
         final String gamePlan;            // nullable
         final List<String> selfLog;       // locked snapshot (see snapshotSelfLog)
         final List<String> gameLog;       // locked snapshot (see snapshotGameLog)
+        final String opponentCardsSeen;   // battlefield + graveyard + exile, preformatted
+        final String sideboardText;       // this game's 15-card sideboard, preformatted
         final boolean multiGameMatch;
         final int matchWins;              // matchPlayer.getWins() at game end
         final int winsNeeded;
@@ -6722,8 +9839,10 @@ public class LLMPlayer extends ComputerPlayer {
         final java.nio.file.Path transcriptGameDir;  // pinned; nullable
 
         private PostgameReflectionSnapshot(UUID gameId, String playerName, String model,
-                String winnerDescription, int turnNum, int selfLife, String gamePlan,
-                List<String> selfLog, List<String> gameLog, boolean multiGameMatch,
+                String winnerDescription, String endReason, boolean selfWon, boolean selfLost,
+                int turnNum, int selfLife, String gamePlan,
+                List<String> selfLog, List<String> gameLog, String opponentCardsSeen,
+                String sideboardText, boolean multiGameMatch,
                 int matchWins, int winsNeeded, List<String> finalLifeLines,
                 List<String> opponentLines, String opponentLives,
                 java.nio.file.Path transcriptGameDir) {
@@ -6732,11 +9851,16 @@ public class LLMPlayer extends ComputerPlayer {
             this.model = model;
             this.modelShort = model.replaceAll("[:/].*", "");
             this.winnerDescription = winnerDescription;
+            this.endReason = endReason;
+            this.selfWon = selfWon;
+            this.selfLost = selfLost;
             this.turnNum = turnNum;
             this.selfLife = selfLife;
             this.gamePlan = gamePlan;
             this.selfLog = selfLog;
             this.gameLog = gameLog;
+            this.opponentCardsSeen = opponentCardsSeen;
+            this.sideboardText = sideboardText;
             this.multiGameMatch = multiGameMatch;
             this.matchWins = matchWins;
             this.winsNeeded = winsNeeded;
@@ -6766,11 +9890,7 @@ public class LLMPlayer extends ComputerPlayer {
                 opponentLives.append(other.getLife());
                 StringBuilder line = new StringBuilder();
                 line.append("  ").append(other.getName()).append(" — ");
-                List<String> oppCardNames = new ArrayList<>();
-                for (UUID cardId : other.getGraveyard()) {
-                    Card c = game.getCard(cardId);
-                    if (c != null) oppCardNames.add(c.getName());
-                }
+                List<String> oppCardNames = LLMGameSerializer.opponentCardNamesSeen(game, other.getId());
                 if (oppCardNames.isEmpty()) {
                     line.append("saw few cards — short game");
                 } else {
@@ -6780,17 +9900,45 @@ public class LLMPlayer extends ComputerPlayer {
                 opponentLines.add(line.toString());
             }
 
+            // This game's sideboard, before the sideboard phase changes it. The
+            // match review asks which sideboard cards would help; without the
+            // list the model invents cards that are not in the 75.
+            String sideboardText;
+            Deck matchDeck = p.matchPlayer != null ? p.matchPlayer.getDeck() : null;
+            if (matchDeck != null) {
+                Set<Card> sbCards = matchDeck.getSideboard();
+                StringBuilder sb = new StringBuilder();
+                sb.append("=== YOUR SIDEBOARD (").append(sbCards.size()).append(" cards) ===\n");
+                if (sbCards.isEmpty()) {
+                    sb.append("  (No sideboard — nothing to swap)\n");
+                } else {
+                    List<Card> sbList = sbCards.stream()
+                            .sorted(Comparator.comparing(Card::getName))
+                            .collect(Collectors.toList());
+                    sb.append(LLMGameSerializer.formatDecklistGrouped(sbList));
+                }
+                sideboardText = sb.toString();
+            } else {
+                sideboardText = "=== YOUR SIDEBOARD (unavailable — no registered deck at game end) ===\n";
+            }
+
             boolean multiGameMatch = p.matchPlayer != null && p.matchPlayer.getWinsNeeded() > 1;
             return new PostgameReflectionSnapshot(
                     game.getId(),
                     p.getName(),
                     p.config.getModel(),
                     LLMGameSerializer.getWinnerDescription(game),
+                    endReasonForPrompt(game),
+                    p.hasWon(),
+                    p.hasLost(),
                     game.getTurnNum(),
                     p.getLife(),
                     p.gamePlan,
                     p.snapshotSelfLog(),
                     gameLogSnapshot,
+                    "=== OPPONENT'S CARDS SEEN ===\n"
+                            + LLMGameSerializer.formatOpponentCardsSeen(game, p.getId()),
+                    sideboardText,
                     multiGameMatch,
                     p.matchPlayer != null ? p.matchPlayer.getWins() : 0,
                     p.matchPlayer != null ? p.matchPlayer.getWinsNeeded() : 1,
@@ -6799,6 +9947,43 @@ public class LLMPlayer extends ComputerPlayer {
                     opponentLives.toString(),
                     p.client != null ? p.client.getTranscriptGameDir() : null);
         }
+    }
+
+    /**
+     * The recorded game-end reason for the post-game prompts, never null: a
+     * played-out win/draw records nothing, and the prompt must say "unknown"
+     * rather than print null.
+     */
+    private static String endReasonForPrompt(Game game) {
+        return LLMGameSerializer.gameEndReason(game);
+    }
+
+    /** True when a post-game chat answer carries no usable content. */
+    private static boolean isBlankPostGameAnswer(LLMResponse resp) {
+        return resp == null || resp.answer == null || resp.answer.trim().isEmpty();
+    }
+
+    /**
+     * One-attempt diagnostic for an empty post-game answer: names the empty
+     * content channel and the provider's finish_reason/usage, so a reasoning
+     * overrun (finish_reason=length) is distinguishable from a transport
+     * failure. Never claims null/timeout for a well-formed empty 200.
+     */
+    private static String describeEmptyPostGameAnswer(LLMResponse resp) {
+        if (resp == null) return "empty content channel (no response object)";
+        String finish = resp.finishReason != null ? resp.finishReason : "(not reported)";
+        String usage = resp.usage != null ? resp.usage.toString() : "(no usage reported)";
+        return "empty content channel, finish_reason=" + finish + ", " + usage
+                + (resp.thinking != null && !resp.thinking.isEmpty()
+                        ? ", reasoning_chars=" + resp.thinking.length() : ", no reasoning returned");
+    }
+
+    /** Truthful stub text for the postgame file when both attempts were empty. */
+    private static String describeEmptyPostGameAnswer(LLMResponse first, LLMResponse retry) {
+        return "(No reflection text: the provider returned an empty content channel on both attempts"
+                + " — this is not a transport failure or a timeout."
+                + " First attempt: " + describeEmptyPostGameAnswer(first) + "."
+                + " Retry with thinking disabled: " + describeEmptyPostGameAnswer(retry) + ".)";
     }
 
     /**
@@ -6820,6 +10005,7 @@ public class LLMPlayer extends ComputerPlayer {
             output.append("Model: ").append(s.model).append("\n");
             output.append("Game: ").append(s.gameId).append("\n");
             output.append("Result: ").append(s.winnerDescription).append("\n");
+            output.append("End reason: ").append(s.endReason).append("\n");
             output.append("Turn: ").append(s.turnNum).append("\n");
             output.append("Life: ").append(s.selfLife).append("\n");
             output.append("Generated: ").append(java.time.LocalDateTime.now()).append("\n");
@@ -6833,6 +10019,7 @@ public class LLMPlayer extends ComputerPlayer {
 
             String winner = s.winnerDescription;
             prompt.append("Result: ").append(winner).append("\n");
+            prompt.append("End reason: ").append(s.endReason).append("\n");
             prompt.append("Final turn: ").append(s.turnNum).append("\n\n");
 
             prompt.append("=== FINAL LIFE TOTALS ===\n");
@@ -6873,6 +10060,13 @@ public class LLMPlayer extends ComputerPlayer {
                 for (String entry : capped) {
                     prompt.append(entry).append("\n");
                 }
+                // The terminal reason line belongs to the log. The core
+                // writes it at GameController.endGame, but this snapshot is taken
+                // earlier (won/lostForced run before the controller's end-game),
+                // so state it here as the last log line instead of leaving the
+                // model with only "X has won/lost the game".
+                prompt.append("Game ended: ").append(winner)
+                        .append(" — reason: ").append(s.endReason).append("\n");
                 prompt.append("\n");
             }
             prompt.append("=== REFLECTION QUESTIONS ===\n");
@@ -6905,8 +10099,20 @@ public class LLMPlayer extends ComputerPlayer {
             // thread by runPostGameReflection, which catches any failure here.
             // ================================================================
             LLMResponse reflection = client.chat(POSTGAME_SYSTEM_PROMPT, prompt.toString());
+            LLMResponse firstReflection = reflection;
+            if (isBlankPostGameAnswer(reflection)) {
+                // A 200 with content:"" and finish_reason=length means the reasoning
+                // loop consumed the whole output budget.
+                // Retry EXACTLY ONCE with thinking suppressed so the answer channel
+                // gets the full configured output budget (maxTokens 0 = omitted, the
+                // provider's own cap — never a hardcoded value).
+                logger.warn("Post-game reflection returned an empty answer channel for "
+                        + s.playerName + " (" + describeEmptyPostGameAnswer(reflection)
+                        + ") — retrying once with thinking disabled");
+                reflection = client.chatNoThinking(POSTGAME_SYSTEM_PROMPT, prompt.toString());
+            }
 
-            if (reflection != null && reflection.answer != null && !reflection.answer.trim().isEmpty()) {
+            if (!isBlankPostGameAnswer(reflection)) {
                 postGameReflection = reflection.answer.trim();
                 if (reflection.thinking != null && !reflection.thinking.isEmpty()) {
                     output.append("--- THINKING ---\n");
@@ -6919,10 +10125,13 @@ public class LLMPlayer extends ComputerPlayer {
                     logger.info("=== POST-GAME REFLECTION ===\n" + output);
                 }
             } else {
-                logger.warn("Post-game reflection returned null/empty for " + s.playerName);
-                // Still write the header so at least a file exists for debugging
+                logger.warn("Post-game reflection returned an empty content channel on both attempts for "
+                        + s.playerName + " (" + describeEmptyPostGameAnswer(reflection) + ")");
+                // Still write the header so at least a file exists for debugging.
+                // The stub must be truthful: an empty content channel is a provider
+                // answer, not a null response or a timeout.
                 output.append("--- REFLECTION ---\n");
-                output.append("(No response from LLM — the model returned null or timed out)\n\n");
+                output.append(describeEmptyPostGameAnswer(firstReflection, reflection)).append("\n\n");
             }
 
             // ================================================================
@@ -6946,29 +10155,58 @@ public class LLMPlayer extends ComputerPlayer {
                         .append(" match. (Your record: ")
                         .append(displayWins).append(" wins).\n\n");
 
-                reviewPrompt.append("Result: ").append(winner).append(".\n\n");
-
-                reviewPrompt.append("Opponents you faced:\n");
-                for (String line : s.opponentLines) {
-                    reviewPrompt.append(line).append("\n");
+                reviewPrompt.append("Result: ").append(winner);
+                if (winner != null && winner.contains("WON")) {
+                    if (s.selfWon) {
+                        reviewPrompt.append(" (you WON)");
+                    } else if (s.selfLost) {
+                        reviewPrompt.append(" (you LOST)");
+                    }
                 }
-                reviewPrompt.append("\n");
-
+                reviewPrompt.append(".\n");
+                reviewPrompt.append("End reason: ").append(s.endReason).append(".\n\n");
                 reviewPrompt.append("Final life total: ").append(s.selfLife).append("\n");
                 reviewPrompt.append("Opponent final life: ").append(s.opponentLives).append("\n\n");
 
-                reviewPrompt.append("=== YOUR KEY DECISIONS ===\n");
-                if (!selfLogSnapshot.isEmpty()) {
-                    int showFrom = Math.max(0, selfLogSnapshot.size() - 20);
-                    for (int i = showFrom; i < selfLogSnapshot.size(); i++) {
-                        reviewPrompt.append(selfLogSnapshot.get(i)).append("\n");
-                    }
-                    if (showFrom > 0) {
-                        reviewPrompt.append("... (").append(showFrom)
-                                .append(" earlier decisions omitted)\n");
-                    }
+                // Opponent visibility is the same set the sideboard prompt uses:
+                // battlefield + graveyard + exile. Graveyard-only was the false
+                // "saw few cards — short game" against a full board.
+                reviewPrompt.append(s.opponentCardsSeen).append("\n");
+
+                // The 15-card sideboard this game was played with, so the review's
+                // advice stays inside the actual 75.
+                reviewPrompt.append(s.sideboardText).append("\n");
+
+                reviewPrompt.append("=== YOUR DECISIONS DURING THE GAME ===\n");
+                List<String> cappedDecisions = capGameLogEntries(
+                        selfLogSnapshot, POSTGAME_GAME_LOG_HEAD_CHARS, POSTGAME_GAME_LOG_TAIL_CHARS);
+                for (String entry : cappedDecisions) {
+                    reviewPrompt.append(entry).append("\n");
                 }
                 reviewPrompt.append("\n");
+
+                // The full game log, capped with the same head+tail budget and
+                // explicit truncation marker as the reflection prompt. The old
+                // last-20-decisions window hid the turn-1..N events the review is
+                // supposed to explain.
+                if (!gameLog.isEmpty()) {
+                    java.util.List<String> cleanedLog = new java.util.ArrayList<>(gameLog.size());
+                    for (String entry : gameLog) {
+                        cleanedLog.add(LLMGameSerializer.cleanHtml(entry));
+                    }
+                    java.util.List<String> cappedLog = capGameLogEntries(
+                            cleanedLog, POSTGAME_GAME_LOG_HEAD_CHARS, POSTGAME_GAME_LOG_TAIL_CHARS);
+                    if (cappedLog.size() != cleanedLog.size()) {
+                        logger.info("Match-review game log truncated for prompt: " + cappedLog.size()
+                                + " entries (was " + cleanedLog.size() + ")");
+                    }
+                    reviewPrompt.append("=== COMPLETE GAME LOG ===\n");
+                    for (String entry : cappedLog) {
+                        reviewPrompt.append(entry).append("\n");
+                    }
+                    reviewPrompt.append("Game ended: ").append(winner)
+                            .append(" — reason: ").append(s.endReason).append("\n\n");
+                }
 
                 reviewPrompt.append("=== YOUR TASK ===\n");
                 reviewPrompt.append("Write a concise match review (100-250 words) covering:\n");
@@ -6997,6 +10235,7 @@ public class LLMPlayer extends ComputerPlayer {
                 output.append("\n=== MATCH REVIEW (for sideboarding) ===\n");
 
                 if (reviewResp != null && reviewResp.answer != null && !reviewResp.answer.trim().isEmpty()) {
+                    matchReviewGameId = s.gameId;
                     matchReview = reviewResp.answer.trim();
                     if (reviewResp.thinking != null && !reviewResp.thinking.isEmpty()) {
                         output.append("--- THINKING ---\n");
@@ -7010,7 +10249,9 @@ public class LLMPlayer extends ComputerPlayer {
                                 + matchReview + "\n=== END ===");
                     }
                 } else {
-                    logger.warn("Match review returned null/empty for " + s.playerName);
+                    logger.warn("Match review returned null/empty for " + s.playerName
+                            + "; carrying the previous review (" + matchReviewGameId
+                            + ") forward only as a STALE, clearly labelled review");
                     output.append("--- REVIEW ---\n");
                     output.append("(No response from LLM — the model returned null or timed out)\n\n");
                 }

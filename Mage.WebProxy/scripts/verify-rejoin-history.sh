@@ -10,7 +10,7 @@ cd "$(dirname "$0")/../.."          # repo root
 CLASSES="Mage.WebProxy/target/classes"
 if [ ! -d "$CLASSES" ]; then
   echo "ERROR: $CLASSES is missing — build the proxy first:" >&2
-  echo "  mvn -q -nsu -pl Mage.WebProxy install -DskipTests" >&2
+  echo "  mvn -q -nsu -Pwebui -pl Mage.WebProxy install -DskipTests" >&2
   exit 1
 fi
 

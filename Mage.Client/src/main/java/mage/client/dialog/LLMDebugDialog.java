@@ -4,6 +4,7 @@ import mage.client.MageFrame;
 import mage.client.components.MageDesktopIconifySupport;
 import mage.view.LLMConversationView;
 import mage.view.LLMConversationView.LLMMessageView;
+import mage.view.LLMReasoningLabel;
 import mage.view.GameView;
 
 import javax.swing.*;
@@ -131,7 +132,21 @@ public class LLMDebugDialog extends MageDialog implements MageDesktopIconifySupp
                 msgNum++;
                 sb.append("═══════════════ #").append(msgNum)
                   .append(" [").append(msg.role.toUpperCase()).append("] ═══════════════\n");
-                sb.append(msg.content).append("\n\n");
+                String reasoning = LLMReasoningLabel.reasoningBody(msg.content);
+                String reasoningLabel = "assistant".equals(msg.role)
+                        ? LLMReasoningLabel.label(reasoning, msg.reasoningSummarized,
+                                LLMReasoningLabel.hiddenMarkerPresent(msg.content))
+                        : null;
+                if (reasoningLabel == null) {
+                    sb.append(msg.content).append("\n\n");
+                } else {
+                    sb.append(LLMReasoningLabel.answerPart(msg.content)).append("\n");
+                    sb.append("--- ").append(reasoningLabel).append(" ---\n");
+                    if (reasoning != null && !reasoning.isEmpty()) {
+                        sb.append(reasoning).append("\n");
+                    }
+                    sb.append("\n");
+                }
             }
 
             // Streaming content — appended live below all existing messages
@@ -140,8 +155,10 @@ public class LLMDebugDialog extends MageDialog implements MageDesktopIconifySupp
                 sb.append("═══════════════ #").append(msgNum)
                   .append(" [STREAMING] ═══════════════\n");
 
-                if (data.streamingReasoning != null && !data.streamingReasoning.isEmpty()) {
-                    sb.append("--- THINKING ---\n");
+                String streamingReasoningLabel = LLMReasoningLabel.label(
+                        data.streamingReasoning, data.streamingReasoningSummarized, false);
+                if (streamingReasoningLabel != null) {
+                    sb.append("--- ").append(streamingReasoningLabel).append(" ---\n");
                     sb.append(data.streamingReasoning);
                     sb.append("\n\n");
                 }

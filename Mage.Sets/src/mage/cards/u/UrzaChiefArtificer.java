@@ -20,6 +20,8 @@ import java.util.UUID;
  */
 public final class UrzaChiefArtificer extends CardImpl {
 
+    private static final long serialVersionUID = -4661107606354793564L;
+
     public UrzaChiefArtificer(UUID ownerId, CardSetInfo setInfo) {
         super(ownerId, setInfo, new CardType[]{CardType.CREATURE}, "{3}{W}{U}{B}");
 

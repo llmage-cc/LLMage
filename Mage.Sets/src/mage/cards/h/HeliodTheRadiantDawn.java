@@ -25,6 +25,7 @@ import mage.watchers.common.CardsDrawnThisTurnWatcher;
 import java.util.UUID;
 
 public class HeliodTheRadiantDawn extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = 9065375553317750567L; // save-compat pin: 1.4.63V1 corpus
 
     private static final FilterCard filter = new FilterEnchantmentCard("enchantment card that isn't a God");
     private static final FilterCard flashFilter = new FilterNonlandCard("spells");
@@ -91,7 +92,7 @@ class HeliodTheWarpedEclipseEffect extends CostModificationEffectImpl {
             return false;
         }
         int amount = game
-                .getOpponents(source.getControllerId())
+                .getOpponents(source.getControllerId(), false)
                 .stream()
                 .mapToInt(watcher::getCardsDrawnThisTurn)
                 .sum();

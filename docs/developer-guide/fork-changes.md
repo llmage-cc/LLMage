@@ -1,6 +1,6 @@
 # What changed from upstream XMage
 
-LLMage is a fork of XMage 1.4.62. It keeps the upstream rules engine, card set, formats, and desktop client behavior, and adds three things: a server-side player that delegates decisions to an LLM, a browser client with a WebSocket proxy, and the core hooks those two need. This page maps the changes by area so a developer coming from upstream knows what is new, what is patched, and what is deliberately untouched.
+LLMage is a fork of XMage 1.4.63. It keeps the upstream rules engine, card set, formats, and desktop client behavior, and adds three things: a server-side player that delegates decisions to an LLM, a browser client with a WebSocket proxy, and the core hooks those two need. This page maps the changes by area so a developer coming from upstream knows what is new, what is patched, and what is deliberately untouched.
 
 > **Who this is for:** developers familiar with XMage who need the fork's delta before reading the code.
 
@@ -35,9 +35,12 @@ The plugin also adds:
 - **Conversation memory.** Prior decisions travel as compact summaries. Long games are summarized when they approach the model's context window, with the most recent exchanges kept verbatim.
 - **API dialects.** A per-seat wire-dialect codec layer (`ApiDialect` + `DialectCodec`) speaks OpenAI-compatible chat-completions (the default), the OpenAI Responses API, or the Anthropic Messages API, deriving the endpoint path and the thinking request shape per dialect. Everything above `LLMClient` is dialect-agnostic.
 - **Thinking control.** A per-model dialect selects `reasoning_effort` or a `thinking` budget object, with a descent ladder for empty answers and a final attempt that disables thinking.
-- **Retries.** Five attempts for 429, 5xx, I/O errors, and empty answers, honoring `Retry-After` and otherwise backing off from 2 to 32 seconds. Other 4xx errors fail immediately.
+- **Retries and recovery.** Five attempts for direct HTTP 429/500/502/503/504, browser-reported retryable failures, I/O errors, and empty answers, honoring direct `Retry-After` and otherwise backing off from 2 to 32 seconds. Other direct 4xx errors fail immediately. Reasoning-only action-list responses get conservative ID recovery or one corrective prompt per decision; token-usage diagnostics distinguish hidden reasoning from absent usage data. Exhausted ordinary priority passes loudly, while a client-key timeout or a callback without a legal pass forfeits.
 - **Transcripts.** Every exchange can be written to a per-game text file, including the system prompt, the user prompt, reasoning, and the final answer.
-- **Personalities.** A 35-name registry supplies a character description and playstyle note, and the display name carries the model prefix.
+- **Personalities.** A 35-name registry supplies character descriptions, playstyle notes, and model-prefixed display names. Personality prompt injection is off by default and explicitly enabled per seat.
+- **Deterministic fast paths.** Empty or pass-only priority windows pass without a model call; a lone legal land play executes directly, with the model path retained if the engine rejects it.
+- **Prompt fidelity.** Every priority prompt carries the full board. Graveyards list every creature and count omitted non-creatures; action lists include legal cross-zone casts, land-card hand abilities, modal-mode text, and controller labels for duplicate targets.
+- **Sideboarding.** List markers and emphasis are normalized, explanation trailers are cut before card parsing, and illegal deck sizes receive two corrections before the unchanged registered deck is submitted and the match quits. Undelivered browser-key sideboard prompts use a bounded 90-second redelivery budget shared across the phase.
 - **Replay data.** Each exchange is recorded against the game-state index so the replay viewer can show what the model saw and answered.
 - **Client-key seats.** A browser can hold the provider key; the server routes prompts to the browser and never stores the secret.
 
@@ -63,7 +66,7 @@ The engine changes are additive and mostly serve the plugin or the web view:
 | `LLMBridgeRegistry` and `LLMPromptPayload` | Classloader-safe bridge between the plugin and the server transport |
 | `Deck.createCard` name fallback | Imports a card when set code or collector number is missing |
 
-`GameImpl.informPlayers` is unmodified. The game log is populated by the data collector, not by an edit in the hot path. That choice keeps upstream merges simpler and keeps non-LLM games free of the cost: the log flag defaults to false and is enabled only when an LLM seat starts.
+`GameImpl.informPlayers` is unmodified. The game log is populated by the data collector, not by an edit in the hot path. That choice keeps upstream merges simpler. The log flag defaults to false; it is enabled for LLM-seated games in `LLMPlayer.useDeck` and for every savable game in `GameController` when `saveGameActivated` is true (the replay viewer's Game Log reads it).
 
 ## Server
 
@@ -74,7 +77,7 @@ The engine changes are additive and mostly serve the plugin or the web view:
 - **`MageServerImpl.llmDecision`** accepts a browser's answer and completes the waiting future.
 - **`GameController`** runs a 500 ms streaming poller while any player reports `isStreaming()`, forcing game-state updates so the board does not freeze during a long model call.
 - **`GameSessionPlayer` and `GameSessionWatcher`** forward LLM conversation updates to the desktop debug window and the web LLM tab.
-- **`TableController`** auto-watches a bot game after the table reaches dueling state, and applies per-seat configs at player creation.
+- **`BotGameHandler`** auto-watches a bot game after the table reaches dueling state; **`TableController`** applies per-seat configs at player creation.
 - **`PlayerFactory`** delivers a seat config through a thread-local before the plugin constructs, so context-window detection and the thinking probe use the seat's endpoint, not the server default.
 - **`config.xml`** gains the `llm*` and `llm2*` attributes and the `Computer - LLM` player type. The launcher passes the effective values as system properties.
 
@@ -107,11 +110,11 @@ The proxy is the only place where the browser protocol exists. The server never 
 
 ## Build, packaging, and scripts
 
-The fork adds build flavors to the proxy so one source tree produces both artifacts:
+The fork adds build flavors to the proxy so one source tree produces both artifacts. The proxy module is opt-in: `-Pwebui` adds it to the Maven reactor; the default build and deploy omit it unless `XMAGE_WEBUI=1` stages it.
 
 - `-Pllmage` compiles the relay and marks the JAR `LLMage-Build: true`.
 - `-Pstock` compiles a null seam, marks the JAR `LLMage-Build: false`, and pairs with `VITE_LLMAGE=false` for the bundle.
-- No profile builds a minimal proxy for tests.
+- No flavor profile builds a minimal proxy for tests.
 
 `scripts/deploy-release.sh` replaces hand-copied JAR lists with an assembly-driven deploy that verifies every JAR and enforces the `lib/` versus `plugins/` layout. `scripts/bootstrap-plugins.sh` materializes the plugin symlinks and fails on a dangling link. Launchers add server, client, proxy, detached, bot-game, monitoring, and log-archive entry points. The root `Makefile` keeps convenience targets for build, test, packaging, card verification, and AI-game load runs.
 

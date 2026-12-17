@@ -16,6 +16,7 @@ import java.util.UUID;
  * @author LevelX2
  */
 public class DamagedPlayerThisTurnPredicate implements ObjectSourcePlayerPredicate<Controllable> {
+    private static final long serialVersionUID = 4263121270011980975L; // save-compat pin: 1.4.63V1 corpus
 
     private final TargetController playerDamaged;
 
@@ -45,7 +46,7 @@ public class DamagedPlayerThisTurnPredicate implements ObjectSourcePlayerPredica
                 return playerDealtDamageBy(controllerId, objectId, game);
             case OPPONENT:
                 // that dealt damage to an opponent this turn
-                for (UUID opponentId : game.getOpponents(playerId)) {
+                for (UUID opponentId : game.getOpponents(playerId, false)) {
                     if (playerDealtDamageBy(opponentId, objectId, game)) {
                         return true;
                     }

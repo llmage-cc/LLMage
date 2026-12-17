@@ -35,14 +35,11 @@ import java.util.UUID;
  * endReason {@code llm_failure}, the opponent wins, chooseUse returns a
  * benign "declined".
  *
- * <p>Two behaviours must NOT change (also pinned here):
- * <ul>
- *   <li>mid-game yes/no failures still propagate — the play-on contract;</li>
- *   <li>the guard wraps ONLY the provider call, so the "LLM yes/no:
- *       unrecognized response" RuntimeException thrown later by the parser is
- *       structurally outside it and cannot be swallowed (it is a parser crash,
- *       not a provider failure — see the code comment at the guard).</li>
- * </ul>
+ * <p>Behaviour pinned here: a pre-game terminal failure forfeits the seat; a
+ * MID-GAME yes/no terminal failure now forfeits too — the same forfeit
+ * policy to every non-priority mid-game callback that exhausts the empty-answer
+ * ladder. The older "mid-game failures still propagate" play-on contract is
+ * superseded for this callback family.
  *
  * <p>Focused fixture: a real duel whose seats are put into the same pre-game
  * window {@code GameImpl.init} uses ({@code beginTurn} per seat, which fills
@@ -162,27 +159,30 @@ public class LLMPreGameYesNoFailureTest {
     }
 
     @Test
-    public void midGameTerminalFailureStillPropagates() {
+    public void midGameTerminalFailureForfeitsTheSeat() {
         Game game = newGame();
         FailingYesNoPlayer llm = new FailingYesNoPlayer("LLM seat", TERMINAL_FAILURE);
         addPlayer(game, llm);
-        addPlayer(game, new StubPlayer("Opponent", RangeOfInfluence.ONE));
+        StubPlayer opponent = new StubPlayer("Opponent", RangeOfInfluence.ONE);
+        addPlayer(game, opponent);
 
-        // The priority loop has started: this is a MID-GAME yes/no ask, which
-        // endWithTechnicalWinner handles.
+        // Real game state: beginTurn fills the range data the concede unwind
+        // reads (see openPreGameWindow). Then the priority loop is marked as
+        // started, which is what makes this a MID-GAME ask.
+        openPreGameWindow(game);
         game.getState().setPriorityPlayerId(llm.getId());
 
-        try {
-            llm.chooseUse(Outcome.Benefit, QUESTION, null, game);
-            Assert.fail("a mid-game terminal failure must propagate (play on), not forfeit");
-        } catch (RuntimeException e) {
-            Assert.assertEquals("the propagated failure is the stubbed one",
-                    TERMINAL_FAILURE, e.getMessage());
-        }
+        // A non-priority mid-game callback that exhausts
+        // the empty-answer ladder forfeits the seat; it must not throw into
+        // GameImpl.playPriority's auto-restore or end in a technical winner.
+        boolean answer = llm.chooseUse(Outcome.Benefit, QUESTION, null, game);
 
-        Assert.assertNull("no reason may be recorded by the pre-game guard",
-                game.getState().getEndReason());
-        Assert.assertFalse("the game must not end in the pre-game guard", game.hasEnded());
-        Assert.assertFalse("the seat must not forfeit mid-game", llm.hasLost());
+        Assert.assertFalse("the terminal failure returns the benign decline", answer);
+        Assert.assertEquals("the seat's provider failure is the recorded reason",
+                GameEndReason.LLM_FAILURE, game.getState().getEndReason());
+        Assert.assertTrue("the game ended", game.hasEnded());
+        Assert.assertTrue("the failing seat loses", llm.hasLost());
+        Assert.assertFalse("the opponent must not be marked lost", opponent.hasLost());
+        Assert.assertTrue("the opponent wins", opponent.hasWon());
     }
 }

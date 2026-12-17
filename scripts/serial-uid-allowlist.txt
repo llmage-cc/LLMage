@@ -2609,7 +2609,6 @@ Mage/src/main/java/mage/game/mulligan/MulliganType.java
 Mage/src/main/java/mage/game/mulligan/ParisMulligan.java
 Mage/src/main/java/mage/game/mulligan/SmoothedLondonMulligan.java
 Mage/src/main/java/mage/game/mulligan/VancouverMulligan.java
-Mage/src/main/java/mage/game/permanent/Battlefield.java
 Mage/src/main/java/mage/game/permanent/Permanent.java
 Mage/src/main/java/mage/game/permanent/PermanentCard.java
 Mage/src/main/java/mage/game/permanent/PermanentImpl.java

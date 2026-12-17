@@ -33,6 +33,8 @@ public class LLMClient {
     /** Dialect mapper selected once from config.getApiDialect() — invisible above this class. */
     private final DialectCodec codec;
     private PrintWriter transcriptWriter;
+    /** Game id the open writer belongs to (null when closed) — see ensureTranscript. */
+    private String transcriptGameId;
     private int exchangeCount = 0;
     private volatile Path transcriptGameDir = null;  // stored for post-game summary placement
 
@@ -191,8 +193,10 @@ public class LLMClient {
     public void copyDebugState(LLMClient other) {
         // Conversation history — defensive copy to avoid concurrent modification
         for (ConversationMessage msg : other.getConversationHistory()) {
-            this.conversationHistory.add(new ConversationMessage(msg.role, msg.content, msg.condensed,
-                    msg.promptType, msg.turn, msg.phaseStep));
+            ConversationMessage copy = new ConversationMessage(msg.role, msg.content, msg.condensed,
+                    msg.promptType, msg.turn, msg.phaseStep);
+            copy.thinkingSummarized = msg.thinkingSummarized;
+            this.conversationHistory.add(copy);
         }
         this.conversationSystemPrompt = other.conversationSystemPrompt;
 
@@ -207,6 +211,12 @@ public class LLMClient {
     public String getStreamingReasoning() { return streamingReasoning; }
     public String getStreamingContent() { return streamingContent; }
     public long getStreamingStartedAt() { return streamingStartedAt; }
+
+    /** True when this seat's dialect returns provider-written reasoning summaries. */
+    public boolean isThinkingSummarizedDialect() {
+        ApiDialect dialect = ApiDialect.fromWire(config.getApiDialect());
+        return dialect == ApiDialect.OPENAI_RESPONSES || dialect == ApiDialect.ANTHROPIC_MESSAGES;
+    }
 
     public static class ConversationMessage {
         public final String role;
@@ -227,6 +237,11 @@ public class LLMClient {
          * with the message through any serialization of the history.
          */
         public String contentBlocks;
+        /**
+         * True when {@link #condensed} holds a provider-written summary of the
+         * reasoning rather than the model's own chain of thought.
+         */
+        public boolean thinkingSummarized;
         /**
          * True when this turn produced thinking blocks, i.e. the next request
          * MUST carry {@link #contentBlocks}. Kept separately from the payload so
@@ -292,6 +307,7 @@ public class LLMClient {
         synchronized (transcriptLock) {
             transcriptToken++;
             closeTranscriptLocked();
+            transcriptGameId = gameId;
         }
         exchangeCount = 0;
         lastTranscriptSystemPrompt = null;  // new game = new system prompt identity
@@ -333,6 +349,25 @@ public class LLMClient {
             // writer — every subsequent writeTranscript call would silently fail.
             throw new RuntimeException("Failed to initialize transcript for gameId=" + gameId + " player=" + playerName + ": " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Guarantee an open transcript for this game before a pre-game question.
+     * The companion question runs inside {@code GameImpl.init()}; when an earlier
+     * seat's question already ended the game, the engine's game-end path closed
+     * every seat's transcript, and the next seat's question would fail fast with
+     * "writeTranscript called before initTranscript". A no-op while this game's
+     * writer is open — writeTranscript itself still fails fast on a closed one.
+     */
+    public void ensureTranscript(String gameId, String playerName) {
+        String dir = config.getTranscriptDir();
+        if (dir == null || dir.isEmpty()) return;
+        synchronized (transcriptLock) {
+            if (transcriptWriter != null && gameId != null && gameId.equals(transcriptGameId)) {
+                return;
+            }
+        }
+        initTranscript(gameId, playerName);
     }
 
     /**
@@ -379,6 +414,36 @@ public class LLMClient {
         }
     }
 
+    /**
+     * Send a simple chat completion with thinking DISABLED for this call only
+     * (no conversation history). Used by the post-game reflection's one-shot
+     * empty-answer retry: a 200 whose content channel is empty because the
+     * reasoning loop consumed the whole output budget (finish_reason=length)
+     * is recovered by asking again WITHOUT reasoning. The body carries no
+     * {@code thinking}/{@code reasoning_effort}; {@code max_tokens} follows the
+     * seat's configured value when set (0 = omitted, provider default) — never
+     * a hardcoded cap.
+     */
+    public LLMResponse chatNoThinking(String systemPrompt, String userPrompt) {
+        boolean useStream = shouldStream();
+        try {
+            String requestBody = buildRequestBodyNoThinking(systemPrompt, userPrompt, useStream);
+            LLMResponse resp;
+            if (useStream) {
+                resp = sendStreamingRequest(requestBody);
+            } else {
+                String responseJson = sendRequest(requestBody);
+                resp = parseResponse(responseJson);
+            }
+            writeTranscript(systemPrompt, userPrompt, resp);
+            return resp;
+        } catch (Throwable t) {
+            logger.error("LLM API call failed: " + t.getMessage(), t);
+            writeTranscript(systemPrompt, userPrompt, null);
+            throw new RuntimeException("LLM API call failed: " + t.getMessage(), t);
+        }
+    }
+
     // ==================================================================
     //  CONVERSATION MEMORY
     // ==================================================================
@@ -394,6 +459,7 @@ public class LLMClient {
         // Dynamic content belongs in the user message, never in this prefix.
         this.conversationSystemPrompt = systemPrompt;
         this.summarizedHistory = null;  // reset on new game
+        this.emptyRecoveryCorrectedPrompt = null;  // new game, new decision prompts
         if (config.isVerboseLogging())
             logger.info("LLM conversation reset (system prompt " + systemPrompt.length() + " chars)");
     }
@@ -447,25 +513,21 @@ public class LLMClient {
         // Summarize if needed before building request (shrinks ctx to avoid overflow)
         summarizeIfNeeded();
 
-        boolean useStream = shouldStream();
         try {
-            String requestBody = buildRequestBodyConv(useStream, fullPrompt, effortOverride);
-            logger.info("LLM request body: " + requestBody.length() + " chars");
-            LLMResponse resp;
-            if (useStream) {
-                resp = sendStreamingRequest(requestBody);
-            } else {
-                String responseJson = sendRequest(requestBody);
-                resp = parseResponse(responseJson);
-            }
-            resp = attachStatedReason(resp);
+            LLMResponse resp = sendConversationOnce(fullPrompt, effortOverride, null, false, "");
+            // An empty content channel is not yet a lost decision — the answer
+            // may be in the reasoning channel, or one corrective prompt that
+            // restates the action list may recover it.
+            resp = recoverEmptyAnswer(fullPrompt, resp, promptType,
+                    correctionPrompt -> sendConversationOnce(correctionPrompt, effortOverride,
+                            null, false, " [corrective retry]"));
 
             // NOW store the compact summary + assistant response
             // These become part of the conversation prefix for the next call.
             // Skip storage on empty answers — a failed exchange (reasoning loop,
             // token budget exhausted) must not pollute conversation history or
             // the retry will send the bloated reasoning back, causing a death spiral.
-            if (resp != null && resp.answer != null && !resp.answer.trim().isEmpty()) {
+            if (hasAnswer(resp)) {
                 conversationHistory.add(new ConversationMessage("user", compactSummary, null,
                         promptType, turn, phaseStep));
                 String assistantContent = buildAssistantMessage(resp);
@@ -513,22 +575,20 @@ public class LLMClient {
         // Summarize if needed before building request (shrinks ctx to avoid overflow)
         summarizeIfNeeded();
 
-        boolean useStream = shouldStream();
+        final String stopSequence = null;
         try {
-            String requestBody = buildRequestBodyConv(useStream, fullPrompt, effortOverride, null, true);
-            logger.info("LLM request body: " + requestBody.length() + " chars [thinking disabled — final attempt]");
-            LLMResponse resp;
-            if (useStream) {
-                resp = sendStreamingRequest(requestBody);
-            } else {
-                String responseJson = sendRequest(requestBody);
-                resp = parseResponse(responseJson);
-            }
-            resp = attachStatedReason(resp);
+            LLMResponse resp = sendConversationOnce(fullPrompt, effortOverride, stopSequence, true,
+                    " [thinking disabled — final attempt]");
+            // The final rung is still an ordinary empty-answer attempt — a
+            // reasoning-channel answer may be recovered, and if one corrective
+            // prompt was not already spent on this decision it is spent here.
+            resp = recoverEmptyAnswer(fullPrompt, resp, promptType,
+                    correctionPrompt -> sendConversationOnce(correctionPrompt, effortOverride,
+                            stopSequence, true, " [corrective retry]"));
 
             // Same store rule as chatConversation: never record a failed
             // (empty-answer) exchange into history.
-            if (resp != null && resp.answer != null && !resp.answer.trim().isEmpty()) {
+            if (hasAnswer(resp)) {
                 conversationHistory.add(new ConversationMessage("user", compactSummary, null,
                         promptType, turn, phaseStep));
                 addAssistantMessage(resp, buildAssistantMessage(resp));
@@ -544,6 +604,161 @@ public class LLMClient {
             writeTranscript("(conversation)", fullPrompt, null);
             throw new RuntimeException("LLM conversation API call failed: " + t.getMessage(), t);
         }
+    }
+
+    // ==================================================================
+    //  EMPTY-CONTENT RECOVERY
+    // ==================================================================
+
+    /**
+     * Sends ONE corrective prompt through the same transport as the decision it
+     * corrects. Declared so the recovery stage can be driven without a provider
+     * (tests) and so a transport failure is never swallowed into a fake answer.
+     */
+    public interface CorrectiveSender {
+        LLMResponse send(String correctivePrompt) throws IOException,
+                java.util.concurrent.TimeoutException;
+    }
+
+    /**
+     * The decision prompt whose corrective prompt was already spent. The
+     * empty-answer ladder re-sends the SAME prompt on every attempt, so this is
+     * what bounds the recovery to ONE extra provider call per decision instead of
+     * one per attempt (the doubling the harness already pays; never multiply it).
+     * Re-armed as soon as a decision is answered, and on resetConversation.
+     */
+    private volatile String emptyRecoveryCorrectedPrompt;
+
+    /**
+     * One provider exchange for a conversation turn: build, send, parse, attach
+     * the stated reason, and apply the client-side terse trim. Used by every
+     * conversation entry point and by the corrective retry, so both paths
+     * cannot drift apart.
+     */
+    private LLMResponse sendConversationOnce(String prompt, String effortOverride, String stopSequence,
+                                             boolean noThinking, String logLabel) throws IOException,
+            java.util.concurrent.TimeoutException {
+        boolean useStream = shouldStream();
+        String requestBody = buildRequestBodyConv(useStream, prompt, effortOverride, stopSequence, noThinking);
+        logger.info("LLM request body: " + requestBody.length() + " chars" + logLabel);
+        LLMResponse resp = useStream
+                ? sendStreamingRequest(requestBody)
+                : parseResponse(sendRequest(requestBody));
+        resp = attachStatedReason(resp);
+        if (codec.requiresClientSideStop() && stopSequence != null
+                && resp != null && resp.answer != null) {
+            // Dialects with no server-side stop parameter (Responses API)
+            // emulate the terse-answer cut client-side: the answer — and the
+            // history/transcript built from it — keeps only the first line.
+            resp = resp.withAnswer(DialectCodecs.firstLine(resp.answer));
+        }
+        return resp;
+    }
+
+    /** True when the response carries a usable answer (non-null, non-blank). */
+    private static boolean hasAnswer(LLMResponse resp) {
+        return resp != null && resp.answer != null && !resp.answer.trim().isEmpty();
+    }
+
+    /**
+     * Empty-content recovery. An empty answer channel on an action-number
+     * decision is not yet a lost decision:
+     *
+     * <ol>
+     *   <li><b>Recover</b> the answer from the reasoning channel when — and only
+     *       when — it unambiguously selects exactly ONE id from the action list
+     *       that is actually in the prompt ({@link LLMAnswerParser#selectedActionId}).
+     *       Nothing is guessed, no default is chosen, and a truncated completion
+     *       ({@code finish_reason=length}) is never mined: an id inside a
+     *       cut-off chain of thought is not an answer.</li>
+     *   <li>Otherwise send ONE corrective prompt that restates the exact action
+     *       list and asks for a single id, and retry once
+     *       ({@link LLMAnswerParser#buildActionListRetryPrompt}). The corrective
+     *       prompt is spent at most once per decision, so the empty-answer
+     *       ladder's own retries can never multiply it.</li>
+     *   <li>Otherwise return the EMPTY answer unchanged. The existing ladder then
+     *       does what it already does — nudge, descend the reasoning effort,
+     *       disable thinking — and the terminal forfeit stays authoritative. A
+     *       provider that answers neither way is seriously broken and must not be
+     *       papered over with an agent-chosen action (Fail Fast).</li>
+     * </ol>
+     *
+     * <p>Returns the response to use for this turn. Public so tests can drive
+     * this stage directly with a scripted sender; the conversation entry points
+     * are its only production callers.
+     *
+     * @param fullPrompt      the decision prompt the model was given
+     * @param resp            the model's response (may be null / empty)
+     * @param promptType      decision type, for the log lines only
+     * @param correctiveSend  the one-shot corrective transport
+     */
+    public LLMResponse recoverEmptyAnswer(String fullPrompt, LLMResponse resp, String promptType,
+                                          CorrectiveSender correctiveSend) throws IOException,
+            java.util.concurrent.TimeoutException {
+        if (hasAnswer(resp)) {
+            // This decision is answered: re-arm the one-shot corrective prompt for
+            // the NEXT decision (the guard below is what bounds it to one per
+            // decision, never one per ladder attempt).
+            emptyRecoveryCorrectedPrompt = null;
+            return resp;
+        }
+        if (resp == null || resp.thinking == null || resp.thinking.trim().isEmpty()) {
+            // Both channels blank: a genuine empty answer. There is nothing to
+            // recover and nothing to restate a correction around.
+            return resp;
+        }
+        LLMAnswerParser.ActionList actions = LLMAnswerParser.parseActionList(fullPrompt);
+        if (actions == null) {
+            // Not an action-number decision (target/mulligan/yes-no/free text),
+            // so there is no list to restate and no id to select. The ladder and
+            // its format-correction path own this decision unchanged.
+            logger.info("LLM answer channel was empty and this '" + promptType
+                    + "' prompt has no action list (" + resp.thinking.length()
+                    + " chars of reasoning, finish_reason=" + resp.finishReason
+                    + ") — recovery not applicable, leaving it to the empty-answer ladder.");
+            return resp;
+        }
+        boolean truncated = "length".equalsIgnoreCase(resp.finishReason);
+        if (!truncated) {
+            Integer id = LLMAnswerParser.selectedActionId(resp.thinking, actions.ids());
+            if (id != null) {
+                logger.warn("LLM answer channel was empty but the reasoning channel unambiguously"
+                        + " selected action " + id + " from this '" + promptType + "' decision's "
+                        + actions.size() + "-entry action list (" + resp.thinking.length()
+                        + " chars of reasoning, finish_reason=" + resp.finishReason
+                        + ") — recovering it as the answer.");
+                return resp.withAnswer(String.valueOf(id));
+            }
+        } else {
+            logger.info("LLM answer channel was empty with finish_reason=length for this '"
+                    + promptType + "' decision — a truncated reasoning blob is never mined for an"
+                    + " action id; asking for one id instead.");
+        }
+
+        String correctivePrompt = LLMAnswerParser.buildActionListRetryPrompt(fullPrompt);
+        if (correctivePrompt == null) return resp;   // unreachable when actions != null
+        if (fullPrompt.equals(emptyRecoveryCorrectedPrompt)) {
+            logger.info("The one corrective prompt for this '" + promptType + "' decision was"
+                    + " already sent and produced no answer — not repeating it; the empty-answer"
+                    + " ladder's descent and terminal forfeit stand.");
+            return resp;
+        }
+        emptyRecoveryCorrectedPrompt = fullPrompt;
+        logger.warn("LLM answer channel was empty and the reasoning channel did not select exactly"
+                + " one action id for this '" + promptType + "' decision (" + resp.thinking.length()
+                + " chars of reasoning, finish_reason=" + resp.finishReason
+                + ") — sending ONE corrective prompt that restates the exact " + actions.size()
+                + "-entry action list and asks for one id.");
+        LLMResponse corrected = correctiveSend.send(correctivePrompt);
+        if (hasAnswer(corrected)) {
+            logger.warn("The corrective prompt produced an answer for this '" + promptType
+                    + "' decision — recovered after one retry.");
+            return corrected;
+        }
+        logger.warn("The corrective prompt also produced no answer for this '" + promptType
+                + "' decision — returning the empty answer to the empty-answer ladder"
+                + " (its terminal forfeit stays authoritative).");
+        return corrected != null ? corrected : resp;
     }
 
     /**
@@ -666,17 +881,38 @@ public class LLMClient {
         // keep the full reasoning; positive = truncate to N chars per message.
         // (Before this change, 0 meant "omit reasoning from history entirely".)
         int thinkLimit = config.getConversationThinkCharsPerMsg();
+        String condensed = null;
         if (resp.thinking != null && !resp.thinking.isEmpty()) {
-            String condensed;
             if (thinkLimit <= 0 || resp.thinking.length() <= thinkLimit) {
                 condensed = resp.thinking;
             } else {
                 condensed = resp.thinking.substring(0, thinkLimit) + "... [reasoning truncated]";
             }
+        } else if (billedHiddenReasoning(resp)) {
+            // Hidden-reasoning marker (settled contract): the
+            // provider billed reasoning tokens but returned no reasoning text.
+            // Emit the SAME fence with a blank body — a fence present with
+            // nothing between its markers is the one signal the web client
+            // reads to show its hidden-reasoning placeholder. A zero or
+            // unknown count stays indistinguishable from "no reasoning" and
+            // writes no fence.
+            condensed = "";
+        }
+        if (condensed != null) {
             sb.append("\n").append(REASONING_FENCE_OPEN).append("\n").append(condensed)
                     .append("\n").append(REASONING_FENCE_CLOSE);
         }
         return sb.toString();
+    }
+
+    /**
+     * True when the provider charged for reasoning tokens it did not return as
+     * text ({@code usage.completion_tokens_details.reasoning_tokens > 0} with
+     * no thinking text). Null usage or a null/zero count is not a signal.
+     */
+    private static boolean billedHiddenReasoning(LLMResponse resp) {
+        Integer reasoningTokens = resp.usage != null ? resp.usage.reasoningTokens : null;
+        return reasoningTokens != null && reasoningTokens > 0;
     }
 
     private void trimConversationHistory() {
@@ -735,6 +971,7 @@ public class LLMClient {
 
     private void addAssistantMessage(LLMResponse resp, String content) {
         ConversationMessage msg = new ConversationMessage("assistant", content);
+        msg.thinkingSummarized = resp.thinkingSummarized;
         // Anthropic round-trip: the blocks of a thinking-bearing turn must be
         // replayed verbatim on the next request. Marking the requirement
         // separately is what lets the codec Fail Fast if the payload is lost.
@@ -757,27 +994,16 @@ public class LLMClient {
             throw new IllegalStateException("chatConversation called before resetConversation");
         }
         summarizeIfNeeded();
-        boolean useStream = shouldStream();
         try {
-            String requestBody = buildRequestBodyConv(useStream, fullPrompt, effortOverride, stopSequence);
-            logger.info("LLM request body: " + requestBody.length() + " chars"
-                    + (stopSequence != null ? " [stop=\\n]" : ""));
-            LLMResponse resp;
-            if (useStream) {
-                resp = sendStreamingRequest(requestBody);
-            } else {
-                String responseJson = sendRequest(requestBody);
-                resp = parseResponse(responseJson);
-            }
-            resp = attachStatedReason(resp);
-            if (codec.requiresClientSideStop() && stopSequence != null
-                    && resp != null && resp.answer != null) {
-                // Dialects with no server-side stop parameter (Responses API)
-                // emulate the terse-answer cut client-side: the answer — and the
-                // history/transcript built from it — keeps only the first line.
-                resp = resp.withAnswer(DialectCodecs.firstLine(resp.answer));
-            }
-            if (resp != null && resp.answer != null && !resp.answer.trim().isEmpty()) {
+            LLMResponse resp = sendConversationOnce(fullPrompt, effortOverride, stopSequence, false,
+                    stopSequence != null ? " [stop=\\n]" : "");
+            // A terse-answer decision that came back with an empty content
+            // channel gets the same reasoning-channel recovery / one corrective
+            // prompt as an ordinary priority decision.
+            resp = recoverEmptyAnswer(fullPrompt, resp, promptType,
+                    correctionPrompt -> sendConversationOnce(correctionPrompt, effortOverride,
+                            stopSequence, false, " [corrective retry]"));
+            if (hasAnswer(resp)) {
                 conversationHistory.add(new ConversationMessage("user", compactSummary, null,
                         promptType, turn, phaseStep));
                 addAssistantMessage(resp, buildAssistantMessage(resp));
@@ -913,8 +1139,14 @@ public class LLMClient {
             }
             return decision.rawResponse;
         } catch (java.util.concurrent.TimeoutException e) {
-            throw new IOException("Browser LLM call timed out after "
-                    + config.getTimeoutSeconds() + "s (requestId=" + payload.requestId + ")", e);
+            String message = "Browser LLM call timed out after "
+                    + config.getTimeoutSeconds() + "s (requestId=" + payload.requestId + ")";
+            // Carry the seat with the failure (settled contract): a game
+            // stopped on this timeout must leave this seat out of the technical
+            // winner choice. The message and the TimeoutException cause are
+            // unchanged, so the existing retry/terminal classifiers still match.
+            throw new IOException(message,
+                    new mage.interfaces.LLMSeatDisconnectedException(payload.seatId, message, e));
         } catch (mage.interfaces.LLMBridgeRegistry.BrowserCallException e) {
             // Browser-reported provider failure. Rethrow TYPED (terminal-failure
             // endgame): flattening to IOException here destroyed httpStatus/retryable,
@@ -960,11 +1192,19 @@ public class LLMClient {
             conn.setRequestProperty("anthropic-version", ANTHROPIC_VERSION);
         }
         // opencode zen/go routes per-session and 400s without this header
-        // ("MissingSessionID", measured live 2026-09-30 on prod game
-        // 97845334). Stable per-seat value so one seat's calls share a session.
+        // ("MissingSessionID", measured live 2026-09-30 on a production
+        // game). Stable per-seat value so one seat's calls share a session.
         if (endpoint != null && endpoint.contains("opencode.ai")) {
             conn.setRequestProperty("x-opencode-session",
                     "llmage-" + Integer.toHexString(sessionIdentity().hashCode()));
+        }
+        // Command Code: x-cmd-zdr is the zero-data-retention routing flag. It is a
+        // policy header, not an enforced gate (both GOAT models answer 200 with or
+        // without it), so the only failure it guards against is silent training use —
+        // keep it on every request to that host. Client-key seats do not come through
+        // here; the browser-side bridge must set the same header.
+        if (endpoint != null && endpoint.contains("commandcode.ai")) {
+            conn.setRequestProperty("x-cmd-zdr", "1");
         }
     }
 
@@ -1419,6 +1659,7 @@ public class LLMClient {
             transcriptWriter = null;
             logger.info("LLM transcript closed (" + exchangeCount + " exchanges)");
         }
+        transcriptGameId = null;
     }
 
     // ==================================================================

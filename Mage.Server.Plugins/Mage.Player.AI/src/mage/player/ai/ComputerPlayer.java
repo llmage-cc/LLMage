@@ -8,15 +8,12 @@ import mage.abilities.mana.ManaOptions;
 import mage.cards.Card;
 import mage.cards.Cards;
 import mage.cards.RateCard;
-import mage.cards.SplitCard;
 import mage.cards.decks.Deck;
 import mage.cards.decks.DeckValidator;
 import mage.cards.decks.DeckValidatorFactory;
-import mage.cards.repository.CardCriteria;
-import mage.cards.repository.CardInfo;
-import mage.cards.repository.CardRepository;
 import mage.choices.Choice;
 import mage.constants.*;
+import mage.filter.Filter;
 import mage.filter.common.FilterLandCard;
 import mage.game.Game;
 import mage.game.draft.Draft;
@@ -32,13 +29,13 @@ import mage.target.Target;
 import mage.target.TargetAmount;
 import mage.target.TargetCard;
 import mage.util.*;
+import mage.utils.LimitedDeckBuilder;
 import org.apache.log4j.Logger;
 
 import java.io.Serializable;
 import java.util.*;
 import java.util.Map.Entry;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 /**
@@ -50,6 +47,7 @@ import java.util.stream.Collectors;
  * @author BetaSteward_at_googlemail.com, JayDi85
  */
 public class ComputerPlayer extends PlayerImpl {
+    private static final long serialVersionUID = -2005336442580439080L; // save-compat pin: pre-1.4.63 corpus
 
     private static final Logger logger = Logger.getLogger(ComputerPlayer.class);
 
@@ -70,18 +68,10 @@ public class ComputerPlayer extends PlayerImpl {
     // TODO: rework AI implementation to use multiple sims calculation instead one by one
     final static int COMPUTER_MAX_THREADS_FOR_SIMULATIONS = 5;//DebugUtil.AI_ENABLE_DEBUG_MODE ? 1 : 5;
 
-
-    // remember picked cards for better draft choices
-    private final transient List<PickedCard> pickedCards = new ArrayList<>();
-    private final transient List<ColoredManaSymbol> chosenColors = new ArrayList<>();
-
     // keep current paying cost info for choose dialogs
     // mana abilities must ask payment too, so keep full chain
     // TODO: make sure it thread safe for AI simulations (all transient fields above and bottom)
     private final transient Map<UUID, ManaCost> lastUnpaidMana = new LinkedHashMap<>();
-
-    // For stopping infinite loops when trying to pay Phyrexian mana when the player can't spend life and no other sources are available
-    private transient boolean alreadyTryingToPayPhyrexian;
 
     public ComputerPlayer(String name, RangeOfInfluence range) {
         super(name, range);
@@ -167,19 +157,31 @@ public class ComputerPlayer extends PlayerImpl {
             (MageItem item) -> { target.add(item.getId(), game); } :
             (MageItem item) -> { target.addTarget(item.getId(), source, game); };
 
+        // Some targets (convoke, Angel's Herald) allow fewer possible targets as more are chosen, and Target.add
+        // doesn't check this. After each pick, skip the candidates that are no longer possible.
+        Set<UUID> stillPossible = null;
+
         // good targets -- choose as much as possible
         for (MageItem item : possibleTargetsSelector.getGoodTargets()) {
+            if (stillPossible != null && !stillPossible.contains(item.getId())) {
+                continue;
+            }
             targetAdder.accept(item);
             if (target.isChoiceCompleted(abilityControllerId, source, game, fromCards)) {
                 return true;
             }
+            stillPossible = target.possibleTargets(abilityControllerId, source, game, fromCards);
         }
         // bad targets -- choose as low as possible
         for (MageItem item : possibleTargetsSelector.getBadTargets()) {
             if (target.isChosen(game)) {
                 break;
             }
+            if (stillPossible != null && !stillPossible.contains(item.getId())) {
+                continue;
+            }
             targetAdder.accept(item);
+            stillPossible = target.possibleTargets(abilityControllerId, source, game, fromCards);
         }
 
         return target.isChosen(game) && !target.getTargets().isEmpty();
@@ -406,6 +408,10 @@ public class ComputerPlayer extends PlayerImpl {
         }
     }
 
+    /**
+     * Takes one step towards paying the last symbol of {@code unpaid}. It activates a mana ability that can pay that
+     * symbol. If none can, it activates the first special mana action, but only if that action can pay the symbol.
+     */
     protected boolean playManaHandling(Ability ability, ManaCost unpaid, final Game game) {
 //        log.info("paying for " + unpaid.getText());
         Set<ApprovingObject> approvingObjects = game.getContinuousEffects().asThough(ability.getSourceId(), AsThoughEffectType.SPEND_OTHER_MANA, ability, ability.getControllerId(), game);
@@ -423,6 +429,72 @@ public class ComputerPlayer extends PlayerImpl {
             producers.addAll(this.getAvailableManaProducersWithCost(game));
         }
 
+        // A mana component may forbid spending mana from certain sources (the
+        // "You can't spend mana to cast this spell" filter on Hogaak, Arisen
+        // Necropolis is one). ManaPool.pay refuses mana whose source fails that
+        // filter, so a tap it rejects can never pay the component — but the tap
+        // still happens and its side effects persist until the rollback. In the
+        // reproduced game the heuristic tapper spent Dryad Arbor for {G} on
+        // turns 14-20 and took away the convoke body the cast needed, leaving
+        // one hybrid pip unpaid and rejecting a legal Hogaak recast (it worked
+        // on turn 10 only because the freshly fetched Arbor was summoning sick
+        // and therefore not a mana producer yet). Never tap a producer the
+        // component's source filter excludes: with no legal mana source the
+        // payment falls through to the alternate mana payment abilities
+        // (convoke, delve, ...), which is the whole point of such a cost.
+        Filter sourceFilter = cost.getSourceFilter();
+        if (sourceFilter != null) {
+            producers.removeIf(producer -> !sourceFilter.match(producer, game));
+        }
+
+        if (payWithManaAbilities(ability, unpaid, cost, producers, hasApprovingObject, game)) {
+            return true;
+        }
+
+        // pay special mana like convoke cost (tap for pay)
+        // GUI: user see "special" button while pay spell's cost
+        // TODO: AI can't prioritize special mana types to pay, e.g. it will use first available
+        SpecialAction specialAction = game.getState().getSpecialActions().getControlledBy(this.getId(), true).values()
+                .stream()
+                .findFirst()
+                .orElse(null);
+
+        // if the action ends mana abilities, first try mana abilities on the rest of the cost
+        if (specialAction != null && specialAction.endsManaAbilities() && unpaid instanceof ManaCosts) {
+            for (ManaCost otherCost : (ManaCosts<ManaCost>) unpaid) {
+                if (otherCost != cost && payWithManaAbilities(ability, unpaid, otherCost, producers, hasApprovingObject, game)) {
+                    return true;
+                }
+            }
+        }
+
+        ManaOptions specialMana = specialAction == null ? null : specialAction.getManaOptions(ability, game, unpaid);
+        if (specialMana != null) {
+            for (Mana netMana : specialMana) {
+                if (cost.testPay(netMana) || hasApprovingObject) {
+                    if (netMana instanceof ConditionalMana && !((ConditionalMana) netMana).apply(ability, game, getId(), cost)) {
+                        continue;
+                    }
+                    if (activateAbility(specialAction, game)) {
+                        return true;
+                    }
+                    // only one time try to pay to skip infinite AI loop
+                    break;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Activates one mana ability whose mana can pay {@code cost}. For a colored {@code cost}, it first tries abilities
+     * that make only mana that {@code unpaid} can use. The mana goes to the pool, so the payment can spend it on any
+     * part of {@code unpaid}.
+     *
+     * @return whether a mana ability was activated
+     */
+    private boolean payWithManaAbilities(Ability ability, ManaCost unpaid, ManaCost cost, List<MageObject> producers, boolean hasApprovingObject, Game game) {
         // use fully compatible colored mana producers first
         for (MageObject mageObject : producers) {
             ManaAbility:
@@ -591,43 +663,6 @@ public class ComputerPlayer extends PlayerImpl {
                 }
             }
         }
-
-        if (alreadyTryingToPayPhyrexian) {
-            return false;
-        }
-
-        // pay phyrexian life costs
-        if (cost.isPhyrexian()) {
-            alreadyTryingToPayPhyrexian = true;
-            // TODO: make sure it's thread safe and protected from modifications (cost/unpaid can be shared between AI simulation threads?)
-            boolean paidPhyrexian = cost.pay(ability, game, ability, playerId, false, null) || hasApprovingObject;
-            alreadyTryingToPayPhyrexian = false;
-            return paidPhyrexian;
-        }
-
-        // pay special mana like convoke cost (tap for pay)
-        // GUI: user see "special" button while pay spell's cost
-        // TODO: AI can't prioritize special mana types to pay, e.g. it will use first available
-        SpecialAction specialAction = game.getState().getSpecialActions().getControlledBy(this.getId(), true).values()
-                .stream()
-                .findFirst()
-                .orElse(null);
-        ManaOptions specialMana = specialAction == null ? null : specialAction.getManaOptions(ability, game, unpaid);
-        if (specialMana != null) {
-            for (Mana netMana : specialMana) {
-                if (cost.testPay(netMana) || hasApprovingObject) {
-                    if (netMana instanceof ConditionalMana && !((ConditionalMana) netMana).apply(ability, game, getId(), cost)) {
-                        continue;
-                    }
-                    if (activateAbility(specialAction, game)) {
-                        return true;
-                    }
-                    // only one time try to pay to skip infinite AI loop
-                    break;
-                }
-            }
-        }
-
         return false;
     }
 
@@ -1000,29 +1035,6 @@ public class ComputerPlayer extends PlayerImpl {
         match.submitDeck(playerId, deck); // do not change a deck
     }
 
-    private static void addBasicLands(Deck deck, String landName, int number) {
-        Set<String> landSets = TournamentUtil.getLandSetCodeForDeckSets(deck.getExpansionSetCodes());
-
-        CardCriteria criteria = new CardCriteria();
-        if (!landSets.isEmpty()) {
-            criteria.setCodes(landSets.toArray(new String[0]));
-        }
-        criteria.rarities(Rarity.LAND).name(landName);
-        List<CardInfo> cards = CardRepository.instance.findCards(criteria);
-
-        if (cards.isEmpty()) {
-            criteria = new CardCriteria();
-            criteria.rarities(Rarity.LAND).name(landName);
-            criteria.setCodes("M15");
-            cards = CardRepository.instance.findCards(criteria);
-        }
-
-        for (int i = 0; i < number; i++) {
-            Card land = cards.get(RandomUtil.nextInt(cards.size())).createCard();
-            deck.getCards().add(land);
-        }
-    }
-
     public static Deck buildDeck(int deckMinSize, List<Card> cardPool, final List<ColoredManaSymbol> colors) {
         return buildDeck(deckMinSize, cardPool, colors, false);
     }
@@ -1047,183 +1059,13 @@ public class ComputerPlayer extends PlayerImpl {
             }
             return deck;
         } else {
-            addBasicLands(deck, "Forest", DECK_SIZE);
+            LimitedDeckBuilder.addBasicLands(deck, "Forest", DECK_SIZE);
             return deck;
         }
     }
 
     public static Deck buildDeckWithNormalCards(int deckMinSize, List<Card> cardPool, final List<ColoredManaSymbol> colors) {
-        // top 23 cards plus basic lands until 40 deck size
-        Deck deck = new Deck();
-        final int DECK_SIZE = deckMinSize != 0 ? deckMinSize : 40;
-        final int DECK_CARDS_COUNT = Math.floorDiv(DECK_SIZE * 23, 40); // 23 from 40
-        final int DECK_LANDS_COUNT = DECK_SIZE - DECK_CARDS_COUNT;
-
-        // sort card pool by top score
-        Map<UUID, Integer> scores = new HashMap<>();
-        cardPool.forEach(card -> scores.put(card.getId(), RateCard.rateCard(card, colors)));
-        List<Card> sortedCards = new ArrayList<>(cardPool);
-        sortedCards.sort((o1, o2) -> Integer.compare(scores.get(o2.getId()), scores.get(o1.getId())));
-
-        // get top cards
-        // nonbasic lands from the pool use lands slots, not spells slots
-        List<Card> deckSpells = new ArrayList<>();
-        int nonBasicLandsCount = 0;
-        int cardNum = 0;
-        while (deckSpells.size() < DECK_CARDS_COUNT && sortedCards.size() > cardNum) {
-            Card card = sortedCards.get(cardNum);
-            if (card.isLand()) {
-                if (!card.isBasic() && nonBasicLandsCount < DECK_LANDS_COUNT) {
-                    deck.getCards().add(card);
-                    nonBasicLandsCount++;
-                }
-            } else {
-                deckSpells.add(card);
-            }
-            cardNum++;
-        }
-        final int BASIC_LANDS_COUNT = DECK_LANDS_COUNT - nonBasicLandsCount;
-
-        // improve curve and creatures amount by other spells from the pool
-        List<Card> otherSpells = sortedCards.subList(cardNum, sortedCards.size())
-                .stream()
-                .filter(card -> !card.isLand())
-                .filter(card -> !RateCard.isOffColorCard(card, colors))
-                .collect(Collectors.toList());
-        improveDeckSpells(deckSpells, otherSpells, scores, DECK_CARDS_COUNT);
-        deck.getCards().addAll(deckSpells);
-
-        // add basic lands by colored mana symbols of the spells
-        // TODO: compensate colors of non basic lands
-        Map<ColoredManaSymbol, Integer> landsByColors = DeckBuildUtils.splitLandsByColors(BASIC_LANDS_COUNT, DeckBuildUtils.countColoredManaSymbols(deck.getCards(), colors));
-        int mostLand = 0;
-        String mostLandName = "Forest"; // default for colorless decks
-        for (Entry<ColoredManaSymbol, Integer> entry : landsByColors.entrySet()) {
-            String landName = getBasicLandName(entry.getKey());
-            addBasicLands(deck, landName, entry.getValue());
-            if (entry.getValue() > mostLand) {
-                mostLand = entry.getValue();
-                mostLandName = landName;
-            }
-        }
-
-        // adds remaining lands (most popular name), e.g. for a small pool without enough spells
-        addBasicLands(deck, mostLandName, DECK_SIZE - deck.getMaindeckCards().size());
-
-        return deck;
-    }
-
-    /**
-     * Improve deck's curve and creatures amount: replace the worst deck's spells by the best other spells from the pool
-     * (deck with 23 spells: max 3 cards with mana value 6+, min 15 creatures, min 4 cards with mana value 2 or less)
-     */
-    private static void improveDeckSpells(List<Card> deckSpells, List<Card> otherSpells, Map<UUID, Integer> scores, int deckSpellsCount) {
-        final int MAX_TOP_DROPS = Math.floorDiv(deckSpellsCount * 3, 23);
-        final int MIN_CREATURES = Math.floorDiv(deckSpellsCount * 15, 23);
-        final int MIN_EARLY_DROPS = Math.floorDiv(deckSpellsCount * 4, 23);
-
-        // too many expensive cards
-        while (countCards(deckSpells, ComputerPlayer::isTopDrop) > MAX_TOP_DROPS) {
-            Card oldCard = findWorstCard(deckSpells, scores, ComputerPlayer::isTopDrop);
-            Card newCard = findBestCard(otherSpells, card -> !isTopDrop(card) && card.isCreature() == oldCard.isCreature());
-            if (newCard == null) {
-                newCard = findBestCard(otherSpells, card -> !isTopDrop(card));
-            }
-            if (newCard == null) {
-                break;
-            }
-            replaceCard(deckSpells, otherSpells, oldCard, newCard);
-        }
-
-        // not enough creatures
-        while (countCards(deckSpells, Card::isCreature) < MIN_CREATURES) {
-            Card oldCard = findWorstCard(deckSpells, scores, card -> !card.isCreature());
-            Card newCard = findBestCard(otherSpells, card -> card.isCreature() && !isTopDrop(card));
-            if (oldCard == null || newCard == null) {
-                break;
-            }
-            replaceCard(deckSpells, otherSpells, oldCard, newCard);
-        }
-
-        // not enough cheap cards
-        while (countCards(deckSpells, ComputerPlayer::isEarlyDrop) < MIN_EARLY_DROPS) {
-            boolean keepCreatures = countCards(deckSpells, Card::isCreature) <= MIN_CREATURES;
-            Card newCard = findBestCard(otherSpells, card -> isEarlyDrop(card) && (!keepCreatures || card.isCreature()));
-            if (newCard == null) {
-                newCard = findBestCard(otherSpells, ComputerPlayer::isEarlyDrop);
-            }
-            if (newCard == null) {
-                break;
-            }
-            boolean newCreature = newCard.isCreature();
-            Card oldCard = findWorstCard(deckSpells, scores, card -> getCurveManaValue(card) >= 4
-                    && (!keepCreatures || newCreature || !card.isCreature()));
-            if (oldCard == null) {
-                break;
-            }
-            replaceCard(deckSpells, otherSpells, oldCard, newCard);
-        }
-    }
-
-    private static int countCards(List<Card> cards, Predicate<Card> filter) {
-        return (int) cards.stream().filter(filter).count();
-    }
-
-    private static Card findWorstCard(List<Card> cards, Map<UUID, Integer> scores, Predicate<Card> filter) {
-        return cards.stream()
-                .filter(filter)
-                .min(Comparator.comparingInt(card -> scores.get(card.getId())))
-                .orElse(null);
-    }
-
-    private static Card findBestCard(List<Card> sortedCards, Predicate<Card> filter) {
-        return sortedCards.stream()
-                .filter(filter)
-                .findFirst()
-                .orElse(null);
-    }
-
-    private static void replaceCard(List<Card> deckSpells, List<Card> otherSpells, Card oldCard, Card newCard) {
-        deckSpells.remove(oldCard);
-        otherSpells.remove(newCard);
-        deckSpells.add(newCard);
-    }
-
-    private static boolean isTopDrop(Card card) {
-        return getCurveManaValue(card) >= 6;
-    }
-
-    private static boolean isEarlyDrop(Card card) {
-        return getCurveManaValue(card) <= 2;
-    }
-
-    /**
-     * Mana value for a deck's curve. Split and room cards: each half can be cast alone, so it uses the cheapest half
-     * (mana value of the whole card is a sum of halves)
-     */
-    private static int getCurveManaValue(Card card) {
-        if (card instanceof SplitCard) {
-            SplitCard splitCard = (SplitCard) card;
-            return Math.min(splitCard.getLeftHalfCard().getManaValue(), splitCard.getRightHalfCard().getManaValue());
-        }
-        return card.getManaValue();
-    }
-
-    private static String getBasicLandName(ColoredManaSymbol color) {
-        switch (color) {
-            case W:
-                return "Plains";
-            case U:
-                return "Island";
-            case B:
-                return "Swamp";
-            case R:
-                return "Mountain";
-            case G:
-                return "Forest";
-            default:
-                throw new IllegalArgumentException("Unknown basic land color: " + color);
-        }
+        return LimitedDeckBuilder.buildDeck(deckMinSize, cardPool, colors);
     }
 
     @Override
@@ -1232,16 +1074,8 @@ public class ComputerPlayer extends PlayerImpl {
         int deckMinSize = deckValidator != null ? deckValidator.getDeckMinSize() : 0;
 
         if (deck != null && deck.getMaindeckCards().size() < deckMinSize && !deck.getSideboard().isEmpty()) {
-            if (chosenColors.isEmpty()) {
-                for (Card card : deck.getSideboard()) {
-                    rememberPick(card, RateCard.rateCard(card, Collections.emptyList()));
-                }
-                List<ColoredManaSymbol> deckColors = chooseDeckColorsIfPossible();
-                if (deckColors != null) {
-                    chosenColors.addAll(deckColors);
-                }
-            }
-            deck = buildDeck(deckMinSize, new ArrayList<>(deck.getSideboard()), chosenColors);
+            List<Card> pool = new ArrayList<>(deck.getSideboard());
+            deck = buildDeck(deckMinSize, pool, RateCard.chooseDeckColors(pool));
         }
         tournament.submitDeck(playerId, deck);
     }
@@ -1277,8 +1111,11 @@ public class ComputerPlayer extends PlayerImpl {
             throw new IllegalArgumentException("No cards to pick from.");
         }
         try {
+            // colors by own picks, it can be changed during the draft
+            List<ColoredManaSymbol> chosenColors = deck == null
+                    ? Collections.emptyList()
+                    : RateCard.chooseDeckColors(new ArrayList<>(deck.getSideboard()));
             Card bestCard = makePickCard(cards, chosenColors);
-            int maxScore = RateCard.rateCard(bestCard, chosenColors);
             int pickedCardRate = RateCard.getBaseCardScore(bestCard);
 
             if (pickedCardRate <= 30) {
@@ -1290,98 +1127,13 @@ public class ComputerPlayer extends PlayerImpl {
                 // take it!
                 if (counterPickScore >= 80) {
                     bestCard = counterPick;
-                    maxScore = RateCard.rateCard(bestCard, chosenColors);
                 }
             }
 
-            String colors = "not chosen yet";
-            // remember card if colors are not chosen yet
-            if (chosenColors.isEmpty()) {
-                rememberPick(bestCard, maxScore);
-                List<ColoredManaSymbol> chosen = chooseDeckColorsIfPossible();
-                if (chosen != null) {
-                    chosenColors.addAll(chosen);
-                }
-            }
-            if (!chosenColors.isEmpty()) {
-                colors = "";
-                for (ColoredManaSymbol symbol : chosenColors) {
-                    colors += symbol.toString();
-                }
-            }
             draft.addPick(playerId, bestCard.getId(), null);
         } catch (Exception e) {
             logger.error("Error during AI pick card for draft playerId = " + getId(), e);
             draft.addPick(playerId, cards.get(0).getId(), null);
-        }
-    }
-
-    /**
-     * Remember picked card with its score.
-     */
-    protected void rememberPick(Card card, int score) {
-        pickedCards.add(new PickedCard(card, score));
-    }
-
-    /**
-     * Choose 2 deck colors for draft: 1. there should be at least 3 cards in
-     * card pool 2. at least 2 cards should have different colors 3. get card
-     * colors as chosen starting from most rated card
-     */
-    protected List<ColoredManaSymbol> chooseDeckColorsIfPossible() {
-        if (pickedCards.size() > 2) {
-            // sort by score and color mana symbol count in descending order
-            pickedCards.sort((o1, o2) -> {
-                if (o1.score.equals(o2.score)) {
-                    Integer i1 = RateCard.getColorManaCount(o1.card);
-                    Integer i2 = RateCard.getColorManaCount(o2.card);
-                    return i2.compareTo(i1);
-                }
-                return o2.score.compareTo(o1.score);
-            });
-            Set<String> chosenSymbols = new HashSet<>();
-            for (PickedCard picked : pickedCards) {
-                int differentColorsInCost = RateCard.getDifferentColorManaCount(picked.card);
-                // choose only color card, but only if they are not too gold
-                if (differentColorsInCost > 0 && differentColorsInCost < 3) {
-                    // if some colors were already chosen, total amount shouldn't be more than 3
-                    if (chosenSymbols.size() + differentColorsInCost < 4) {
-                        for (String symbol : picked.card.getManaCostSymbols()) {
-                            symbol = symbol.replace("{", "").replace("}", "");
-                            if (RateCard.isColoredMana(symbol)) {
-                                chosenSymbols.add(symbol);
-                            }
-                        }
-                    }
-                }
-                // only two or three color decks are allowed
-                if (chosenSymbols.size() > 1 && chosenSymbols.size() < 4) {
-                    List<ColoredManaSymbol> colorsChosen = new ArrayList<>();
-                    for (String symbol : chosenSymbols) {
-                        ColoredManaSymbol manaSymbol = ColoredManaSymbol.lookup(symbol.charAt(0));
-                        if (manaSymbol != null) {
-                            colorsChosen.add(manaSymbol);
-                        }
-                    }
-                    if (colorsChosen.size() > 1) {
-                        // no need to remember picks anymore
-                        pickedCards.clear();
-                        return colorsChosen;
-                    }
-                }
-            }
-        }
-        return null;
-    }
-
-    private static class PickedCard {
-
-        public Card card;
-        public Integer score;
-
-        public PickedCard(Card card, int score) {
-            this.card = card;
-            this.score = score;
         }
     }
 

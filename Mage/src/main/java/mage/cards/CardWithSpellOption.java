@@ -35,7 +35,14 @@ public abstract class CardWithSpellOption extends CardImpl {
         return spellCard;
     }
 
-    /** Whether the main card is one of this object's current casting options. */
+    /**
+     * Fork-only API (upstream removed the equivalent methods in 1.4.63V2): the
+     * LLM decision layer needs to know whether each half is a current casting
+     * option, because it falls back to a card's own spell ability when the
+     * engine's playable list omits an inset half.
+     * <p>
+     * Whether the main card is one of this object's current casting options.
+     */
     public boolean isMainCardCastOptionAvailable(Game game) {
         return true;
     }

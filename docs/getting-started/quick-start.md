@@ -11,8 +11,8 @@ a step works or how to choose a different endpoint, read [Installation](installa
 
 ```bash
 java -version     # must report 21
-mvn -version      # must report 3.8 or newer
-node -v           # any current LTS release
+mvn -version      # must report 3.9 or newer
+node -v           # 20.19+ (20.x) or 22.12+
 ollama --version  # optional if you use a hosted API
 ```
 
@@ -27,20 +27,20 @@ bundle in a fresh clone.
 ```bash
 cd <path-to-xmage>
 export MAVEN_OPTS=-Xmx9g
-mvn clean install -DskipTests
-mvn -pl Mage.WebProxy install -DskipTests -Pllmage
+mvn clean install -DskipTests -Pllmage
+mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage   # opt-in legacy web proxy
 (cd Mage.WebProxy/web/frontend/react && npm ci && npm run build)
 (cd Mage.Server && mvn package assembly:single -DskipTests)
-scripts/deploy-release.sh
+XMAGE_WEBUI=1 scripts/deploy-release.sh
 ```
 
 | Step | Why it is needed |
 |---|---|
-| `mvn clean install -DskipTests` | Builds every module into its `target/` directory. The 9 GB heap is required; the default heap runs out of memory in `mage-sets` |
-| `mvn -pl Mage.WebProxy install -Pllmage` | Rebuilds the proxy in the LLMage flavor. A plain build produces the minimal proxy, and the deploy script rejects it |
+| `mvn clean install -DskipTests -Pllmage` | Builds every default module into its `target/` directory. The 9 GB heap is required; the default heap runs out of memory in `mage-sets`. The legacy web proxy is opt-in (`-Pwebui`) and is not built by this line |
+| `mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage` | Builds the opt-in legacy web proxy in the LLMage flavor. Without `-Pllmage` it builds the minimal proxy, and the deploy script rejects it |
 | `npm ci && npm run build` | Produces the browser bundle in `Mage.WebProxy/web/frontend/` |
 | `mvn package assembly:single` | Produces `Mage.Server/target/mage-server.zip`, which the deploy script reads for its jar list |
-| `scripts/deploy-release.sh` | Copies every runtime jar into `Mage.Server/release/` and verifies each one |
+| `XMAGE_WEBUI=1 scripts/deploy-release.sh` | Copies every runtime jar into `Mage.Server/release/` and verifies each one; `XMAGE_WEBUI=1` also stages the legacy proxy jar (omit it for a server without the legacy web UI) |
 
 The build takes several minutes; most of it is spent in `mage-sets`. The deploy prints the jar
 counts and ends with `release deploy complete`.
@@ -136,11 +136,11 @@ LLM against LLM, or `--bo3` for a best-of-three match.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `OutOfMemoryError` during the build | Maven's default heap | `export MAVEN_OPTS=-Xmx9g` and rebuild |
-| `mage-web-proxy is the STOCK flavor` | Proxy built without `-Pllmage` | Rebuild with `-Pllmage`, then deploy again |
-| `mage-web-proxy JAR not found` | Proxy never built | `mvn -pl Mage.WebProxy install -DskipTests -Pllmage` |
+| `mage-web-proxy is the STOCK flavor` | Proxy built without `-Pllmage` | Rebuild with `-Pwebui -Pllmage`, then deploy again |
+| `mage-web-proxy JAR not found` | Proxy never built | `mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage` |
 | `Frontend directory not found` | Bundle never built | `npm ci && npm run build` in the React directory |
 | "Server is likely offline" in the browser | `localhost` resolved to IPv6 | Type `127.0.0.1` in the Server field |
-| No `LLM Player` option in the seat type list | Server or proxy built without LLM support | Rebuild the proxy with `-Pllmage`, redeploy, restart both |
+| No `LLM Player` option in the seat type list | Server or proxy built without LLM support | Rebuild the proxy with `-Pwebui -Pllmage`, redeploy, restart both |
 | Server starts but loads zero cards | A runtime jar is missing from `release/lib/` | Run `scripts/deploy-release.sh` again; do not copy jars by hand |
 
 More symptoms and their causes are in [Troubleshooting](../reference/troubleshooting.md).

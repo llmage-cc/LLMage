@@ -174,7 +174,8 @@ public class EmblemsTest extends CardTestPlayerBase {
         castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Wrenn's Resolve");
         waitStackResolved(1, PhaseStep.PRECOMBAT_MAIN);
         castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
-        setChoice(playerA, false, 2);
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
+        setChoice(playerA, false, 2); // keep the original target on both copies
 
         setStopAt(1, PhaseStep.END_TURN);
         execute();

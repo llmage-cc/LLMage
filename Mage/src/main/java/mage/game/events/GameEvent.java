@@ -14,6 +14,7 @@ import java.util.UUID;
  * @author BetaSteward_at_googlemail.com
  */
 public class GameEvent implements Serializable {
+    private static final long serialVersionUID = -7239834381360783050L; // save-compat pin: 1.4.63V1 corpus
 
     protected EventType type;
     protected UUID id;
@@ -77,7 +78,7 @@ public class GameEvent implements Serializable {
         DRAW_TWO_OR_MORE_CARDS, // event calls for multi draws only (if player draws 2+ cards at once)
         DRAW_CARD, DREW_CARD,
         EXPLORE, EXPLORED, // targetId is exploring permanent, playerId is its controller
-        CONNIVE, // targetId is conniving permanent, playerId is its controller
+        CONNIVE, CONNIVED, // targetId is conniving permanent, playerId is its controller
         ECHO_PAID,
         MIRACLE_CARD_REVEALED,
         /* MADNESS_CARD_EXILED,
@@ -269,6 +270,8 @@ public class GameEvent implements Serializable {
         ACTIVATE_ABILITY, ACTIVATED_ABILITY,
         /* ACTIVATE_ABILITY, ACTIVATED_ABILITY,
          WARNING, do not use choose dialogs inside, can be calls multiple types, e.g. on playable checking
+         WARNING, fire for both normal and mana abilities (605.3), so can come without stack object, 
+         use game.getStack().getStackObject(event.getTargetId()) - Do not raise for Special actions (116.1)
          targetId    id of the ability to activate / use
          sourceId    sourceId of the object with that ability
          playerId    player that tries to use this ability
@@ -420,6 +423,7 @@ public class GameEvent implements Serializable {
         CAN_TAKE_MULLIGAN,
         SCRY, SCRIED, SCRY_TO_BOTTOM,
         SURVEIL, SURVEILED,
+        SOUGHT, // playerId sought amount cards by one seek action; targetId is the player
         PROLIFERATE, PROLIFERATED,
         FATESEALED,
         FLIP_COIN, FLIP_COINS, COIN_FLIPPED,

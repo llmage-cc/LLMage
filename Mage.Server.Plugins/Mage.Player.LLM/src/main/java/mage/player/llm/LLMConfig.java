@@ -116,8 +116,11 @@ public class LLMConfig implements java.io.Serializable {
     // best-effort and never fails a move.
     private boolean askReason = false;
 
-    // Personality — inject a character personality + playstyle into the system prompt
-    private boolean personalityEnabled = true;
+    // Personality — inject a character personality + playstyle into the system prompt.
+    // OFF by default: personalities add prompt noise and can confound
+    // model-vs-model comparison. The feature stays available per seat
+    // (personalityEnabled) or globally via -Dxmage.llm[2].personality_enabled=true.
+    private boolean personalityEnabled = false;
     private String personalityName = null;  // null = auto-detect from bot name; set to override
 
     // Bot name — override the auto-generated name (null = random/auto-assign)
@@ -205,7 +208,8 @@ public class LLMConfig implements java.io.Serializable {
             + "\n"
             + "MANA MANAGEMENT — VERY IMPORTANT:\n"
             + "  Every untapped mana source is listed in the 'Untapped Mana Sources' section with an\n"
-            + "  id (L1, L2, …). To cast or activate something that needs mana of specific colors, add\n"
+            + "  id (L1, L2, …); an entry starting with '-' has no usable mana ability and cannot be\n"
+            + "  named in a plan. To cast or activate something that needs mana of specific colors, add\n"
             + "  'mana:L3,L4' to your answer — e.g. '3 mana:L1,L3' — listing the ids of the sources you\n"
             + "  want tapped, and the engine taps exactly those. (Sources is shorthand; only lands\n"
             + "  spend a land drop.) If you omit the mana plan, sources are auto-tapped; this may\n"

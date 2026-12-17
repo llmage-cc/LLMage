@@ -17,7 +17,7 @@ import java.util.Collections;
 import java.util.UUID;
 
 /**
- * F-REJOIN-2 regression: a successful {@code rejoin_game} must record the live game id
+ * Regression: a successful {@code rejoin_game} must record the live game id
  * on the client IMMEDIATELY, not only via the server's later callbacks.
  *
  * Reproduced live 2026-09-27 with two real browsers (see

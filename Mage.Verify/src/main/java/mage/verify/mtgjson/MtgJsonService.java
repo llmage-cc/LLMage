@@ -25,6 +25,11 @@ public final class MtgJsonService {
 
     private static final boolean MTGJSON_OFFLINE_MODE = false; // enable to keep mtgjson files forever instead everyday update
 
+    // CI pins the card-data audit to a fixed dataset: with -Dxmage.mtgjson.dir=<dir> every
+    // dataset file is opened from that directory and nothing is downloaded or refreshed.
+    // Unset keeps the legacy path (build-in resource, then a once-per-day download).
+    static final String MTGJSON_DIR_PROPERTY = "xmage.mtgjson.dir";
+
     private static final Logger logger = Logger.getLogger(MtgJsonService.class);
 
     public static Map<String, String> mtgJsonToXMageCodes = new HashMap<>();
@@ -49,11 +54,45 @@ public final class MtgJsonService {
     }
 
     private static <T> T readFromZip(String filename, Class<T> clazz) throws IOException {
+        return readFromZip(openDataset(filename), clazz);
+    }
+
+    /**
+     * Opens one MTGJSON dataset file.
+     * <p>
+     * When the {@code xmage.mtgjson.dir} system property is set, the file is opened from
+     * that directory only: nothing is downloaded or refreshed, and a missing file is a
+     * hard error (fail-fast, with the expected path in the message) instead of a fallback
+     * to the network. When the property is not set, the legacy path is unchanged.
+     */
+    static InputStream openDataset(String filename) throws IOException {
+        String dir = System.getProperty(MTGJSON_DIR_PROPERTY);
+        if (dir != null && !dir.trim().isEmpty()) {
+            File pinnedDir = new File(dir.trim());
+            File pinnedFile = new File(pinnedDir, filename);
+            if (!pinnedDir.isDirectory()) {
+                throw pinnedDatasetError(dir.trim(),
+                        "is not a directory, so the dataset file cannot exist", pinnedFile);
+            }
+            if (!pinnedDir.canRead()) {
+                throw pinnedDatasetError(dir.trim(),
+                        "cannot be read, so the dataset file cannot be opened", pinnedFile);
+            }
+            if (!pinnedFile.isFile()) {
+                throw pinnedDatasetError(dir.trim(), "the dataset file is missing", pinnedFile);
+            }
+            if (!pinnedFile.canRead()) {
+                throw pinnedDatasetError(dir.trim(), "the dataset file cannot be read", pinnedFile);
+            }
+            logger.info("mtgjson: use pinned file " + filename + " from " + pinnedFile.getAbsolutePath());
+            return Files.newInputStream(pinnedFile.toPath());
+        }
+
         // build-in file
         InputStream stream = MtgJsonService.class.getResourceAsStream(filename);
         if (stream != null) {
             logger.info("mtgjson: use build-in file " + filename);
-            return readFromZip(stream, clazz);
+            return stream;
         }
 
         // already downloaded file - can try to refresh it once per day for better verify results
@@ -62,7 +101,7 @@ public final class MtgJsonService {
         boolean hasExistingFile = file.exists();
         if (hasExistingFile && (MTGJSON_OFFLINE_MODE || System.currentTimeMillis() - file.lastModified() < maxFileAgeMs)) {
             logger.info("mtgjson: use existing file " + filename + " from " + file.getAbsolutePath());
-            return readFromZip(Files.newInputStream(file.toPath()), clazz);
+            return Files.newInputStream(file.toPath());
         } else if (hasExistingFile) {
             logger.info("mtgjson: existing file " + filename + " is older than 24 hours, downloading fresh copy");
         }
@@ -83,10 +122,15 @@ public final class MtgJsonService {
 
         if (hasExistingFile) {
             logger.info("mtgjson: using existing file " + filename + " from " + file.getAbsolutePath());
-            return readFromZip(Files.newInputStream(file.toPath()), clazz);
+            return Files.newInputStream(file.toPath());
         }
 
         throw new IOException("mtgjson: can't found or download file, check your connection " + filename);
+    }
+
+    private static IOException pinnedDatasetError(String dir, String problem, File file) {
+        return new IOException("mtgjson: pinned dataset directory is set (-D"
+                + MTGJSON_DIR_PROPERTY + "=" + dir + ") but " + problem + ": " + file.getAbsolutePath());
     }
 
     private static <T> T readFromZip(InputStream stream, Class<T> clazz) throws IOException {

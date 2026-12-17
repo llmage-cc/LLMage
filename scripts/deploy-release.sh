@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Deploy freshly-built LLMage (XMage fork) JARs into Mage.Server/release/{lib,plugins}/.
 #
-# This fork ships the web-proxy jar in FLAVORS from one source
-# tree (-Pllmage / -Pstock / minimal). This deploy ships the LLMage flavor:
-# build with `mvn clean install -DskipTests -Pllmage` before running it
+# This fork ships the legacy web proxy (Mage.WebProxy) in FLAVORS from one
+# source tree. It is OPT-IN and NOT in the default reactor: the default deploy
+# does not build or stage it. When enabled (set XMAGE_WEBUI=1 and build it
+# explicitly), the jar must be the LLMage flavor:
+#   mvn -Pwebui -Pllmage -pl Mage.WebProxy -am install -DskipTests
 # (build-stock.sh produces the stock pair for official-server artifacts).
 #
 # Source of truth for the dependency set: the Maven assembly output
@@ -16,8 +18,8 @@
 # PlayerFactory resolves player/game types from. The Maven assembly instead puts
 # those same jars in its own plugins/ dir, so copying them to release/lib/ keeps
 # bootstrap-plugins.sh working.
-# release/plugins/ holds the two jars bootstrap can find there: the LLM player
-# plugin and the web proxy.
+# release/plugins/ holds the jars bootstrap can find there: the LLM player
+# plugin, plus the opt-in web proxy when staged with XMAGE_WEBUI=1.
 #
 # EXCEPTION — the web proxy must NEVER be copied into release/lib/: both
 # mage-server and mage-web-proxy carry a root log4j.properties, the JVM
@@ -38,6 +40,8 @@ cd "$ROOT"
 # Artifact version = the root pom's <mage-version> (single source of truth).
 V="$(awk -F'[<>]' '/<mage-version>/{print $3; exit}' pom.xml 2>/dev/null || true)"
 [ -n "$V" ] || { echo "FATAL: cannot read <mage-version> from $ROOT/pom.xml" >&2; exit 1; }
+# Legacy web UI is opt-in; the default deploy does not stage the proxy jar.
+WITH_WEBUI="${XMAGE_WEBUI:-0}"
 BUILD_DIR=/tmp/xmage-assembly
 ZIP=Mage.Server/target/mage-server.zip
 
@@ -82,12 +86,19 @@ jar_ok() {
 }
 
 mkdir -p Mage.Server/release/lib Mage.Server/release/plugins
+PINNED_H2=h2-2.5.252.jar
+H2_CLASSPATH_DIRS=(Mage.Server/release/lib Mage.Server/release/plugins)
 
 # 1. Clean old versioned JARs (stale versions on the classpath cause subtle breakage).
 find Mage.Server/release/lib     -maxdepth 1 -name '*-1.4.5*.jar' -delete
 find Mage.Server/release/lib     -maxdepth 1 -name '*-1.4.6*.jar' -delete
 find Mage.Server/release/plugins -maxdepth 1 -name '*-1.4.5*.jar' -delete
 find Mage.Server/release/plugins -maxdepth 1 -name '*-1.4.6*.jar' -delete
+
+# Stale H2 engines: both lib/* and plugins/* are on the server classpath.
+# Remove the vulnerable 1.4 line everywhere; the guard below rejects every other
+# non-pinned engine instead of letting directory order choose the loaded driver.
+find "${H2_CLASSPATH_DIRS[@]}" -maxdepth 1 -name 'h2-1.4*.jar' -delete
 
 # 2/3. Every jar the runtime needs, sourced from an authoritative copy and verified.
 #      Project jars come from their module target/; everything else from ~/.m2.
@@ -145,7 +156,24 @@ done < "$BUILD_DIR/jar-list.txt"
 echo "sourced $copied jars (target/=$from_target, m2=$from_m2, failures=$missing)"
 [ "$missing" -eq 0 ] || { echo "FATAL: $missing jar(s) could not be sourced" >&2; exit 1; }
 
-# 2b. GUARD: exactly one version per org.mage artifact. The assembly's fileSet copies
+# 2b. GUARD: exactly one H2 engine across both classpath directories, and it
+#     must be the pinned fixed artifact in release/lib/. A sole arbitrary H2 jar
+#     is not sufficient: older 2.x versions may still contain the target CVEs.
+h2_unpinned="$(find "${H2_CLASSPATH_DIRS[@]}" -maxdepth 1 -name 'h2-*.jar' ! -name "$PINNED_H2" -printf '%p\n')"
+if [ -n "$h2_unpinned" ]; then
+    echo "FATAL: non-pinned H2 engine(s) on the server classpath:" >&2
+    echo "$h2_unpinned" | sed 's/^/  /' >&2
+    exit 1
+fi
+h2_count="$(find "${H2_CLASSPATH_DIRS[@]}" -maxdepth 1 -name 'h2-*.jar' | wc -l)"
+if [ "$h2_count" -ne 1 ] || [ ! -f "Mage.Server/release/lib/$PINNED_H2" ]; then
+    echo "FATAL: expected only Mage.Server/release/lib/$PINNED_H2 across release/lib+plugins; found $h2_count H2 jar(s)" >&2
+    find "${H2_CLASSPATH_DIRS[@]}" -maxdepth 1 -name 'h2-*.jar' -printf '  %p\n' >&2
+    exit 1
+fi
+echo "OK   server classpath has only release/lib/$PINNED_H2"
+
+# 2c. GUARD: exactly one version per org.mage artifact. The assembly's fileSet copies
 #     the release tree as it stands, so a tree left over from the previous release makes
 #     the zip list BOTH versions; both then reach the classpath and which one wins is
 #     directory order (hit 2026-10-20: 33 jars at 1.4.61 alongside 1.4.62). If the tree
@@ -194,20 +222,30 @@ if [ -f Mage.Server.Plugins/Mage.Player.Human/target/mage-player-human-${V}.jar 
        Mage.Server/release/plugins/mage-player-human.jar
 fi
 
-# 5. Web proxy (standalone jar; also sits on the server's plugin classpath).
-cp Mage.WebProxy/target/mage-web-proxy-${V}.jar \
-   Mage.Server/release/plugins/mage-web-proxy-${V}.jar
+# 5. Web proxy (legacy web UI) — opt-in only. The module is not in the default
+#    reactor; build it with -Pwebui and set XMAGE_WEBUI=1 to stage it.
+if [ "$WITH_WEBUI" = 1 ]; then
+    cp Mage.WebProxy/target/mage-web-proxy-${V}.jar \
+       Mage.Server/release/plugins/mage-web-proxy-${V}.jar
+else
+    rm -f Mage.Server/release/plugins/mage-web-proxy-*.jar
+    echo "skip legacy web proxy (opt-in: build with -Pwebui, then run XMAGE_WEBUI=1 scripts/deploy-release.sh)"
+fi
 
 # 6. Verify: every project jar deployed must be byte-identical to its build output,
 #    and every deployed jar must be loadable.
 echo "--- integrity checks ---"
-for pair in \
-    "Mage/target/mage-${V}.jar Mage.Server/release/lib/mage-${V}.jar" \
-    "Mage.Sets/target/mage-sets-${V}.jar Mage.Server/release/lib/mage-sets-${V}.jar" \
-    "Mage.Server/target/mage-server-${V}.jar Mage.Server/release/lib/mage-server-${V}.jar" \
-    "Mage.Common/target/mage-common-${V}.jar Mage.Server/release/lib/mage-common-${V}.jar" \
-    "Mage.Server.Plugins/Mage.Player.LLM/target/mage-player-llm.jar Mage.Server/release/plugins/mage-player-llm-${V}.jar" \
-    "Mage.WebProxy/target/mage-web-proxy-${V}.jar Mage.Server/release/plugins/mage-web-proxy-${V}.jar"; do
+pairs=(
+    "Mage/target/mage-${V}.jar Mage.Server/release/lib/mage-${V}.jar"
+    "Mage.Sets/target/mage-sets-${V}.jar Mage.Server/release/lib/mage-sets-${V}.jar"
+    "Mage.Server/target/mage-server-${V}.jar Mage.Server/release/lib/mage-server-${V}.jar"
+    "Mage.Common/target/mage-common-${V}.jar Mage.Server/release/lib/mage-common-${V}.jar"
+    "Mage.Server.Plugins/Mage.Player.LLM/target/mage-player-llm.jar Mage.Server/release/plugins/mage-player-llm-${V}.jar"
+)
+if [ "$WITH_WEBUI" = 1 ]; then
+    pairs+=("Mage.WebProxy/target/mage-web-proxy-${V}.jar Mage.Server/release/plugins/mage-web-proxy-${V}.jar")
+fi
+for pair in "${pairs[@]}"; do
     set -- $pair
     a=$(md5sum "$1" | cut -d' ' -f1)
     b=$(md5sum "$2" | cut -d' ' -f1)
@@ -235,17 +273,21 @@ echo "--- counts ---"
 echo "lib:     $(ls Mage.Server/release/lib/*.jar | wc -l) jars"
 echo "plugins: $(ls Mage.Server/release/plugins/*.jar | wc -l) jars"
 
-# This fork fails the deploy if the proxy jar is the WRONG flavor.
-P_MANIFEST="$(unzip -p Mage.Server/release/plugins/mage-web-proxy-${V}.jar META-INF/MANIFEST.MF 2>/dev/null || true)"
-if echo "$P_MANIFEST" | grep -q "LLMage-Build: false"; then
-    echo "FATAL: deployed mage-web-proxy is the STOCK flavor (LLMage-Build: false) —" >&2
-    echo "       rebuild with: mvn clean install -DskipTests -Pllmage -pl Mage.WebProxy" >&2
-    exit 1
+# Legacy web UI (opt-in): fail the deploy if an enabled proxy jar is the WRONG flavor.
+if [ "$WITH_WEBUI" = 1 ]; then
+    P_MANIFEST="$(unzip -p Mage.Server/release/plugins/mage-web-proxy-${V}.jar META-INF/MANIFEST.MF 2>/dev/null || true)"
+    if echo "$P_MANIFEST" | grep -q "LLMage-Build: false"; then
+        echo "FATAL: deployed mage-web-proxy is the STOCK flavor (LLMage-Build: false) —" >&2
+        echo "       rebuild with: mvn -Pwebui -Pllmage -pl Mage.WebProxy -am install -DskipTests" >&2
+        exit 1
+    fi
+    if ! echo "$P_MANIFEST" | grep -q "LLMage-Build: true"; then
+        echo "FATAL: deployed mage-web-proxy has NO LLMage flavor marker (minimal/test" >&2
+        echo "       build?) — rebuild with: mvn -Pwebui -Pllmage -pl Mage.WebProxy -am install -DskipTests" >&2
+        exit 1
+    fi
+    echo "OK   mage-web-proxy flavor: LLMage (manifest LLMage-Build: true)"
+else
+    echo "OK   legacy web proxy not staged (opt-in: XMAGE_WEBUI=1)"
 fi
-if ! echo "$P_MANIFEST" | grep -q "LLMage-Build: true"; then
-    echo "FATAL: deployed mage-web-proxy has NO LLMage flavor marker (minimal/test" >&2
-    echo "       build?) — rebuild with: mvn clean install -DskipTests -Pllmage -pl Mage.WebProxy" >&2
-    exit 1
-fi
-echo "OK   mage-web-proxy flavor: LLMage (manifest LLMage-Build: true)"
 echo "release deploy complete (version ${V})"

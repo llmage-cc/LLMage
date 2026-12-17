@@ -14,11 +14,11 @@
  * all-opponents-lost path.
  *
  * OUR server now ships the reason itself: GameEndView carries `endReason`
- * (mage.game.GameEndReason — "llm_failure" | "concede" | "timeout" | "idle" |
- * "quit" | "technical_error" | "unknown"), and the proxy puts it on the rich
- * `game_over` frame as `endReason` for the viewer's OWN seat (null for a
- * watcher, who has no seat). That field is authoritative and is what
- * endDialogKind uses first.
+ * (mage.game.GameEndReason — "llm_failure" | "seat_disconnected" | "concede" |
+ * "timeout" | "idle" | "quit" | "technical_error" | "unknown"), and the proxy
+ * puts it on the rich `game_over` frame as `endReason` for the viewer's OWN
+ * seat (null for a watcher, who has no seat). That field is authoritative and
+ * is what endDialogKind uses first.
  *
  * The log-line inference remains ONLY as the fallback for an older server (or
  * an older proxy) whose payload omits the field: GameEndView used to expose
@@ -32,16 +32,24 @@
  * renders (same pattern as visibleRightTabs / resultDisplay).
  */
 
-/** The literal the engine stamps on a terminal-seat-failure line (LLMPlayer.java:2200). */
-const TERMINAL_FAILURE_MARKER = 'LLM provider failure'
+/**
+ * The literals the engine stamps on a terminal-seat-failure line:
+ *  - "LLM provider failure" — a provider/model failure (LLM_FAILURE);
+ *  - "LLM seat disconnected" — the client-key browser connection was never
+ *    restored before the grace period (SEAT_DISCONNECTED; LLMPlayer's seat-gone
+ *    branch of the same concede). Both are fatal lines.
+ */
+const TERMINAL_FAILURE_MARKERS = ['LLM provider failure', 'LLM seat disconnected'] as const
 
 /**
  * True for the engine's terminal-seat-failure line, e.g.
- * "<seat> loses the game (LLM provider failure)." — the one reason signal that
- * survives to the browser. HTML-stripped text still contains the marker.
+ * "<seat> loses the game (LLM provider failure)." or
+ * "<seat> loses the game (LLM seat disconnected; …)." — the one reason signal
+ * that survives to the browser for an older payload. HTML-stripped text still
+ * contains the marker.
  */
 export function isTerminalFailureLine(message: string | undefined): boolean {
-  return (message ?? '').includes(TERMINAL_FAILURE_MARKER)
+  return TERMINAL_FAILURE_MARKERS.some((marker) => (message ?? '').includes(marker))
 }
 
 /**
@@ -51,7 +59,7 @@ export function isTerminalFailureLine(message: string | undefined): boolean {
  */
 export function terminalFailureSeat(message: string | undefined): string | null {
   const msg = message ?? ''
-  if (!msg.includes(TERMINAL_FAILURE_MARKER)) return null
+  if (!isTerminalFailureLine(msg)) return null
   const idx = msg.indexOf(' loses the game')
   if (idx <= 0) return null
   const seat = msg.slice(0, idx).trim()
@@ -136,7 +144,8 @@ export function logHasTerminalFailure(events: Array<{ message?: string }>): bool
  * Which end-of-game dialog to render.
  *  - 'defeat'             — the viewer lost (unchanged).
  *  - 'technical-victory'  — a WIN that was awarded because the opponent
- *                           forfeited on a terminal provider failure.
+ *                           forfeited on a terminal provider failure or a lost
+ *                           client-key connection.
  *  - 'technical-error'    — a WIN the ENGINE awarded on a critical server/game
  *                           error. The game did not play out, so this is NOT
  *                           presented as a victory.
@@ -146,10 +155,13 @@ export function logHasTerminalFailure(events: Array<{ message?: string }>): bool
  *  1. !hasWon -> 'defeat'. A lost seat is a lost seat whatever the reason says
  *     (a timeout/idle/quit reason on the viewer's own seat is still a loss; a
  *     technical-error game also awards the non-winner a loss).
- *  2. `endReason === 'llm_failure'` -> 'technical-victory', for ANY seat count.
- *     The engine records that reason exactly where LLMPlayer.concedeOnTerminalFailure
- *     concedes, so it is authoritative — and it is the reason >2-seat games were
- *     previously mislabelled as played-out wins.
+ *  2. `endReason === 'llm_failure'` or `'seat_disconnected'` -> 'technical-victory',
+ *     for ANY seat count. The engine records those reasons exactly where
+ *     LLMPlayer.concedeOnTerminalFailure concedes, so they are authoritative —
+ *     and they are the reasons >2-seat games were previously mislabelled as
+ *     played-out wins. Both are wins the player did not earn by playing: a
+ *     provider failure and a lost client-key connection each make the seat
+ *     CONCEDE (settled seat_disconnected contract).
  *  2b. `endReason === 'technical_error'` -> 'technical-error', for ANY seat
  *     count. The engine stamps it in GameImpl.endWithTechnicalWinner when a
  *     critical server/game error forced it to award a winner by life/time/
@@ -184,6 +196,15 @@ export const END_DIALOG_TITLES: Record<EndDialogKind, string> = {
 export const END_DIALOG_TECHNICAL_NOTE =
   'Opponent forfeited — LLM provider failure. The game did not play out.'
 
+/**
+ * The explanatory line when the forfeit was a dead client-key connection
+ * (endReason 'seat_disconnected'), not a provider failure. The engine keeps the
+ * two reasons distinct on purpose; the dialog must not call a lost connection a
+ * model failure.
+ */
+export const END_DIALOG_SEAT_DISCONNECTED_NOTE =
+  'Opponent lost the connection — the seat disconnected and forfeited. The game did not play out.'
+
 /** The explanatory line the technical-error dialog adds under its title. */
 export const END_DIALOG_TECHNICAL_ERROR_NOTE =
   'The server hit a critical error and could not continue the game. A result was awarded automatically — the game did not play out.'
@@ -199,7 +220,9 @@ export function endDialogKind(
   // ('unknown' is the engine's "nothing recorded" default — a played-out win —
   // so it takes the same branch as the other non-failure reasons.)
   if (typeof endReason === 'string' && endReason.length > 0) {
-    if (endReason === 'llm_failure') return 'technical-victory'
+    if (endReason === 'llm_failure' || endReason === 'seat_disconnected') {
+      return 'technical-victory'
+    }
     // An engine-awarded technical result is not a win the player earned: name
     // the server error instead of "Victory!".
     if (endReason === 'technical_error') return 'technical-error'

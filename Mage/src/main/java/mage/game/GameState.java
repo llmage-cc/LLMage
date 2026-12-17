@@ -129,9 +129,6 @@ public class GameState implements Serializable, Copyable<GameState> {
     private Map<UUID, MageObjectAttribute> mageObjectAttribute = new HashMap<>();
     private Map<UUID, Integer> zoneChangeCounter = new HashMap<>();
     private Map<UUID, Card> copiedCards = new HashMap<>();
-    // Card copies that remain in a nonstandard zone while a source permanent exists.
-    // The normal state-based action removes all other card copies outside the stack/battlefield.
-    private Map<UUID, UUID> persistentCardCopySources = new HashMap<>();
     private int permanentOrderNumber;
     private final Map<UUID, FilterCreaturePermanent> usePowerInsteadOfToughnessForDamageLethalityFilters = new HashMap<>();
     private Set<MageObjectReference> commandersToStay = new HashSet<>(); // commanders that do not go back to command zone
@@ -354,7 +351,6 @@ public class GameState implements Serializable, Copyable<GameState> {
         this.mageObjectAttribute = CardUtil.deepCopyObject(state.mageObjectAttribute);
         this.zoneChangeCounter.putAll(state.zoneChangeCounter);
         this.copiedCards.putAll(state.copiedCards);
-        this.persistentCardCopySources.putAll(state.persistentCardCopySources);
         this.permanentOrderNumber = state.permanentOrderNumber;
         this.applyEffectsCounter = state.applyEffectsCounter;
         state.usePowerInsteadOfToughnessForDamageLethalityFilters.forEach((uuid, filter)
@@ -414,7 +410,6 @@ public class GameState implements Serializable, Copyable<GameState> {
         zones.clear();
         simultaneousEvents.clear();
         copiedCards.clear();
-        persistentCardCopySources.clear();
         usePowerInsteadOfToughnessForDamageLethalityFilters.clear();
         permanentOrderNumber = 0;
         gameLog.clear();
@@ -436,6 +431,10 @@ public class GameState implements Serializable, Copyable<GameState> {
      */
     public void restore(GameState state, boolean keepStack) {
         // no needs in copy here cause GameState already copied on save and it will be used only one time here
+        // battlefield change epoch is runtime bookkeeping, not game state - carry the live value
+        // over the restore below, otherwise undo/rollback would rewind it and suppress the next
+        // board update (Battlefield.changeEpoch comment)
+        Battlefield liveBattlefield = this.battlefield;
         this.activePlayerId = state.activePlayerId;
         this.playerList.setCurrent(state.activePlayerId);
         this.playerByOrderId = state.playerByOrderId;
@@ -452,6 +451,7 @@ public class GameState implements Serializable, Copyable<GameState> {
         this.helperEmblems = state.helperEmblems;
         this.exile = state.exile;
         this.battlefield = state.battlefield;
+        this.battlefield.keepChangeEpochFrom(liveBattlefield);
         this.turnNum = state.turnNum;
         this.stepNum = state.stepNum;
         this.extraTurnId = state.extraTurnId;
@@ -475,7 +475,6 @@ public class GameState implements Serializable, Copyable<GameState> {
         this.mageObjectAttribute = state.mageObjectAttribute;
         this.zoneChangeCounter = state.zoneChangeCounter;
         this.copiedCards = state.copiedCards;
-        this.persistentCardCopySources = state.persistentCardCopySources;
         this.permanentOrderNumber = state.permanentOrderNumber;
         this.applyEffectsCounter = state.applyEffectsCounter;
         state.usePowerInsteadOfToughnessForDamageLethalityFilters.forEach((uuid, filter)
@@ -1750,19 +1749,6 @@ public class GameState implements Serializable, Copyable<GameState> {
 
     public Collection<Card> getCopiedCards() {
         return copiedCards.values();
-    }
-
-    public void keepCardCopyWhileSourceExists(UUID cardId, UUID sourcePermanentId) {
-        // Some rules create persistent card copies that are exempt from the normal copy cleanup SBA.
-        persistentCardCopySources.put(cardId, sourcePermanentId);
-    }
-
-    public void stopKeepingCardCopy(UUID cardId) {
-        persistentCardCopySources.remove(cardId);
-    }
-
-    public UUID getPersistentCardCopySource(UUID cardId) {
-        return persistentCardCopySources.get(cardId);
     }
 
     /**

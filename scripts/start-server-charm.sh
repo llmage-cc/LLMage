@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the XMage server for web-UI LLM games (charm or ollama-cloud provider).
+# Launch the XMage server for web-UI LLM games (charm, ollama-cloud or commandcode provider).
 #
 # Secret hygiene: this file contains NO secrets and must never gain any. The API
 # key is read at launch time from the file named by $XMAGE_KEY_FILE (outside the
@@ -12,7 +12,7 @@
 # There is deliberately NO ./key.txt fallback inside the repo: an in-repo key file
 # is one `git add -f` away from being committed.
 #
-# Provider selection: XMAGE_LLM_PROVIDER=charm (default) | ollama.
+# Provider selection: XMAGE_LLM_PROVIDER=charm (default) | ollama | commandcode.
 # Both LLM seats use the selected provider; effort defaults to "low" and can be
 # overridden with XMAGE_LLM_EFFORT. Per-game overrides can still be set in the
 # web UI's LLM config form — a field left empty there falls back to these
@@ -23,27 +23,27 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PROVIDER="${XMAGE_LLM_PROVIDER:-charm}"
 case "$PROVIDER" in
     charm)
-        PROVIDER_KEY_FILE="ckey.txt"
         DEFAULT_ENDPOINT="https://hyper.charm.land/v1/chat/completions"
         DEFAULT_MODEL="deepseek-v4.1-flash"
         ;;
     ollama)
-        PROVIDER_KEY_FILE="okey.txt"
         DEFAULT_ENDPOINT="https://ollama.com/v1/chat/completions"
         DEFAULT_MODEL="deepseek-v4-flash:cloud"
         ;;
+    commandcode)
+        # Command Code GOAT (api.commandcode.ai). Model ids are vendor-prefixed here
+        # (deepseek/deepseek-v4.1-flash, z-ai/glm-5.3-flash); the ZDR flag header is
+        # added by LLMClient.applyProviderHeaders for this host.
+        DEFAULT_ENDPOINT="https://api.commandcode.ai/provider/v1/chat/completions"
+        DEFAULT_MODEL="deepseek/deepseek-v4.1-flash"
+        ;;
     *)
-        echo "FATAL: XMAGE_LLM_PROVIDER='$PROVIDER' not supported (charm|ollama)" >&2
+        echo "FATAL: XMAGE_LLM_PROVIDER='$PROVIDER' not supported (charm|ollama|commandcode)" >&2
         exit 1
         ;;
 esac
 
 KEY_FILE="${XMAGE_KEY_FILE:-}"
-if [ -z "$KEY_FILE" ]; then
-    for candidate in "$HERE/../../ignore/$PROVIDER_KEY_FILE" "$HERE/../../key.txt"; do
-        if [ -r "$candidate" ]; then KEY_FILE="$candidate"; break; fi
-    done
-fi
 [ -n "$KEY_FILE" ] && [ -r "$KEY_FILE" ] || {
     echo "FATAL: no readable key file for provider '$PROVIDER' (set XMAGE_KEY_FILE to a readable key file outside the repo)" >&2
     exit 1
@@ -65,12 +65,12 @@ export LLM2_MODEL="$MODEL" LLM2_ENDPOINT="$ENDPOINT" LLM2_KEY="$LLM_KEY" LLM2_EF
 #   P1_PYTHON       venv interpreter with torch + safetensors (the net is not an LLM)
 #   P1_PKG_DIR      cwd for `-m argentum_ml.p1.serve` (the dir CONTAINING argentum_ml/)
 #   P1_CHECKPOINT   checkpoint directory (the model weights)
-# The runtime lives in the workspace ignore/ dir (<repo-parent>/ignore/argentum-p1-runtime,
-# ~1.4 GB) and is NOT part of the repo — resolved here exactly like the key files above.
+# The runtime is not part of the repo (~1.4 GB) and is not provisioned by any
+# image or deploy; P1_RUNTIME_DIR defaults to <repo-root>/argentum-p1-runtime.
 # Unset, P1Worker falls back to a pruned scratch path, so a COMPUTER_P1 seat
 # would fail at createPlayer. No secret here (paths only); override any of the
 # three from the environment if the runtime moves.
-P1_RUNTIME_DIR="${P1_RUNTIME_DIR:-$HERE/../../ignore/argentum-p1-runtime}"
+P1_RUNTIME_DIR="${P1_RUNTIME_DIR:-$HERE/../argentum-p1-runtime}"
 export P1_PYTHON="${P1_PYTHON:-$P1_RUNTIME_DIR/venv/bin/python}"
 export P1_PKG_DIR="${P1_PKG_DIR:-$P1_RUNTIME_DIR/pkg/ml/src}"
 export P1_CHECKPOINT="${P1_CHECKPOINT:-$P1_RUNTIME_DIR/ckpt-0016}"

@@ -39,6 +39,7 @@ import { useGameStore } from '../src/store/gameStore'
 import { replayLogSliceFor } from '../src/store/slices/replaySlice'
 import { GameEndDialog } from '../src/components/GameEndDialog'
 import {
+  END_DIALOG_SEAT_DISCONNECTED_NOTE,
   END_DIALOG_TECHNICAL_NOTE,
   END_DIALOG_TITLES,
   WINNER_GLYPH,
@@ -66,7 +67,9 @@ const ev = (seq: number, message: string, type: 'action' | 'talk' = 'action'): G
   ({ seq, type, message })
 
 // ── A. the discriminator ──
-const FATAL = "glm-5.3-flash-dana loses the game (LLM provider failure)."
+const SEAT = 'glm-5.3-flash-dana'
+const FATAL = `${SEAT} loses the game (LLM provider failure).`
+const SEAT_GONE = `${SEAT} loses the game (LLM seat disconnected; no answer before the grace period expired).`
 check('A1: fatal line recognized (plain)', isTerminalFailureLine(FATAL))
 check('A2: fatal line recognized through the server <font> colouring',
   isTerminalFailureLine("<font color='#20B2AA'>glm-5.3-flash-dana</font> loses the game (LLM provider failure)."))
@@ -81,6 +84,11 @@ check('A4: seat name extracted from the fatal line',
 check('A5: logHasTerminalFailure over a list',
   logHasTerminalFailure([ev(1, 'hi'), ev(2, FATAL)])
     && !logHasTerminalFailure([ev(1, 'hi')]))
+check('A6: seat-disconnected line recognized (plain + <font> colouring)',
+  isTerminalFailureLine(SEAT_GONE)
+    && isTerminalFailureLine(`<font color='#20B2AA'>${SEAT}</font> loses the game (LLM seat disconnected; no answer before the grace period expired).`))
+check('A7: seat name extracted from the seat-disconnected line',
+  terminalFailureSeat(SEAT_GONE) === SEAT)
 
 // ── B. dialog kind ──
 check('B1: 2-seat win + fatal line in log -> technical-victory',
@@ -97,9 +105,12 @@ check('B5: titles exact',
     && END_DIALOG_TITLES['defeat'] === 'Defeat')
 check('B6: forfeit note names the cause',
   END_DIALOG_TECHNICAL_NOTE.includes('forfeit') && END_DIALOG_TECHNICAL_NOTE.includes('LLM provider failure'))
+check('B7: seat_disconnected is the same technical win at any seat count',
+  endDialogKind(true, 2, false, 'seat_disconnected') === 'technical-victory'
+    && endDialogKind(true, 4, false, 'seat_disconnected') === 'technical-victory'
+    && endDialogKind(false, 2, false, 'seat_disconnected') === 'defeat')
 
 // ── C. the contradictory post-mortem log, verbatim ──
-const SEAT = 'glm-5.3-flash-dana'
 const contradictoryLog = [
   ev(1, `${SEAT}'s library is shuffled`),        // pre-failure: KEEP
   ev(2, `${SEAT} decides to take mulligan`),     // pre-failure: KEEP
@@ -132,6 +143,18 @@ check('C7: isPostLossSeatNoise covers the tail strings',
     && isPostLossSeatNoise('A keeps hand')
     && isPostLossSeatNoise("A's library is shuffled")
     && !isPostLossSeatNoise('A casts Brainstorm'))
+// The NEW server line for a dead client-key connection must arm the same
+// filter: otherwise the redundant loss line and the post-loss mulligan tail
+// return for a seat that never answered.
+const disconnectLog = [
+  ev(1, SEAT_GONE),
+  ev(2, 'BugHunterkbg has won the game'),
+  ev(3, `${SEAT} has lost the game`),
+  ev(4, `${SEAT} decides to take mulligan`),
+]
+check('C8: seat-disconnected line arms the same post-loss filter',
+  filterPostLossNoise(disconnectLog).map((e) => e.seq).join(',') === '1,2',
+  filterPostLossNoise(disconnectLog).map((e) => e.seq).join(','))
 
 // ── D. fatal-line tint class ──
 check('D1: fatal line gets log-fatal on top of the usual classes',
@@ -139,6 +162,8 @@ check('D1: fatal line gets log-fatal on top of the usual classes',
 check('D2: ordinary lines keep their old classes',
   logLineClass('action', 'draws a card') === 'log-entry log-action'
     && logLineClass('talk', 'hi') === 'log-entry log-talk')
+check('D3: seat-disconnected line is tinted final too',
+  logLineClass('action', SEAT_GONE) === 'log-entry log-action log-fatal')
 
 // ── E. real replay slice + real live store pipeline ──
 const replayFrame = {
@@ -200,6 +225,19 @@ check('F4: technical-error result shows the server-error title + note, never Vic
   techErrHtml.includes('Game ended on server error')
     && techErrHtml.includes('did not play out')
     && !techErrHtml.includes('Victory!'))
+
+// A seat that lost its connection (the pinned new reason) is the same forfeit
+// win, but the note must name the lost connection, not an LLM provider failure.
+useGameStore.setState({ eventLog: [] })
+useGameStore.getState().setGameOver('You won the game on turn 1.', {
+  hasWon: true, players: TWO_SEATS, endReason: 'seat_disconnected',
+})
+const seatGoneHtml = renderToStaticMarkup(createElement(GameEndDialog, { result: 'You won the game on turn 1.' }))
+check('F5: seat-disconnected win shows the forfeit title + connection note, never plain Victory',
+  seatGoneHtml.includes('Victory (by forfeit)')
+    && seatGoneHtml.includes(END_DIALOG_SEAT_DISCONNECTED_NOTE)
+    && !seatGoneHtml.includes('LLM provider failure')
+    && !seatGoneHtml.includes('Victory!'))
 
 // ── G. glyph safety ──
 check('G1: WINNER_GLYPH is ASCII-only (cannot tofu)',

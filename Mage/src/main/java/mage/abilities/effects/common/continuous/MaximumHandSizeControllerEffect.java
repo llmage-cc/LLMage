@@ -20,6 +20,7 @@ import mage.util.CardUtil;
  * @author nantuko, LevelX2
  */
 public class MaximumHandSizeControllerEffect extends ContinuousEffectImpl {
+    private static final long serialVersionUID = 944700766024908815L; // save-compat pin: 1.4.63V1 corpus
 
     public enum HandSizeModification {
         SET, INCREASE, REDUCE
@@ -160,8 +161,8 @@ public class MaximumHandSizeControllerEffect extends ContinuousEffectImpl {
             }
         }
 
-        if (duration == Duration.EndOfGame) {
-            sb.append(" for the rest of the game");
+        if (!duration.toString().isEmpty()) {
+            sb.append(' ').append(duration.toString());
         }
         staticText = sb.toString();
     }

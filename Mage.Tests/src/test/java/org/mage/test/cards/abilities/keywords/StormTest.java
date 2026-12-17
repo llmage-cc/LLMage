@@ -265,4 +265,83 @@ public class StormTest extends CardTestPlayerBase {
 
         assertExileCount(playerA, 8); // 6 from Mind's Desire and the Desire and the Yawgmoth's Will
     }
+
+    // ── one yes/no question per storm copy batch (R1 storm "apply to all") ──
+
+    /**
+     * Two copies, same target: the batch question is asked once. "Keep all targets"
+     * (YES) means every copy keeps Grapeshot's original target, so no per-copy
+     * "Change this ... target?" prompt may appear — strict mode would fail on one.
+     */
+    @Test
+    public void testStormBatchKeepAllTargetsAsksOnce() {
+        setStrictChooseMode(true);
+
+        addCard(Zone.BATTLEFIELD, playerA, "Mountain", 4);
+        addCard(Zone.HAND, playerA, "Grapeshot");
+        addCard(Zone.HAND, playerA, "Lightning Bolt", 2);
+
+        castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        castSpell(1, PhaseStep.POSTCOMBAT_MAIN, playerA, "Grapeshot", playerB);
+
+        // single answer for the whole 2-copy batch: keep all targets
+        setChoice(playerA, "Yes");
+
+        setStopAt(1, PhaseStep.END_TURN);
+        execute();
+
+        assertLife(playerB, 11); // 2 Bolts + Grapeshot + its 2 copies, all on playerB
+    }
+
+    /**
+     * Two copies, different targets: choosing targets at the batch question keeps
+     * today's per-copy target choice. Copy 1 keeps playerB, copy 2 is moved to playerA.
+     */
+    @Test
+    public void testStormBatchChooseTargetsPerCopy() {
+        setStrictChooseMode(true);
+
+        addCard(Zone.BATTLEFIELD, playerA, "Mountain", 4);
+        addCard(Zone.HAND, playerA, "Grapeshot");
+        addCard(Zone.HAND, playerA, "Lightning Bolt", 2);
+
+        castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        castSpell(1, PhaseStep.POSTCOMBAT_MAIN, playerA, "Grapeshot", playerB);
+
+        setChoice(playerA, "No");   // batch: choose targets for the copies
+        setChoice(playerA, "No");   // copy 1: keep playerB
+        setChoice(playerA, "Yes");  // copy 2: change target ...
+        addTarget(playerA, playerA); // ... to playerA
+
+        setStopAt(1, PhaseStep.END_TURN);
+        execute();
+
+        assertLife(playerB, 12); // 2 Bolts + original Grapeshot + copy 1
+        assertLife(playerA, 19); // copy 2
+    }
+
+    /**
+     * Untargeted storm (Empty the Warrens) must not get the batch question: there
+     * are no targets to keep, and no per-copy target prompts today either.
+     */
+    @Test
+    public void testStormBatchUntargetedAsksNothing() {
+        setStrictChooseMode(true);
+
+        addCard(Zone.BATTLEFIELD, playerA, "Mountain", 6);
+        addCard(Zone.HAND, playerA, "Empty the Warrens");
+        addCard(Zone.HAND, playerA, "Lightning Bolt", 2);
+
+        castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Lightning Bolt", playerB);
+        castSpell(1, PhaseStep.POSTCOMBAT_MAIN, playerA, "Empty the Warrens");
+
+        setStopAt(1, PhaseStep.END_TURN);
+        execute();
+
+        assertLife(playerB, 14);
+        assertPermanentCount(playerA, "Goblin Token", 6); // 3 resolutions x 2 tokens
+    }
 }

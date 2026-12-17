@@ -12,7 +12,7 @@ asserts the REAL wire behavior of WebProxyClient.handleGameAsk:
                       — the game must advance (turn >= 1 game state arrives);
   3. no error frames surface during the flow.
 
-Run:  python3 scripts/verify-mulligan-labels-e2e.py --jar target/mage-web-proxy-1.4.62.jar \
+Run:  python3 scripts/verify-mulligan-labels-e2e.py --jar target/mage-web-proxy-1.4.63.jar \
         --xmage 127.0.0.1:17171 [--user <base>] [--pass <pw>]
 Requires a running XMage server. Every run logs in under its own throwaway
 account (XMage refuses a second login while a session is alive; names cap at 14

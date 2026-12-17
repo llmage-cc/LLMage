@@ -39,6 +39,7 @@ public class MindbreakTrapTest extends CardTestPlayerBase {
         castSpell(2, PhaseStep.PRECOMBAT_MAIN, playerB, shock, playerA);
 
         castSpell(2, PhaseStep.POSTCOMBAT_MAIN, playerB, grapeShot, playerA);
+        setChoice(playerB, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerB, false, 2); // do not change targets for copies
 
         waitStackResolved(2, PhaseStep.POSTCOMBAT_MAIN, 1); // Let the storm ability resolve to put the copies on the stack

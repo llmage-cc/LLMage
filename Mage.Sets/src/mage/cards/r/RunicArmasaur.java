@@ -19,6 +19,7 @@ import java.util.UUID;
  * @author LevelX2
  */
 public final class RunicArmasaur extends CardImpl {
+    private static final long serialVersionUID = 818975563050612315L; // save-compat pin: 1.4.63V1 corpus
 
     public RunicArmasaur(UUID ownerId, CardSetInfo setInfo) {
         super(ownerId, setInfo, new CardType[]{CardType.CREATURE}, "{1}{G}{G}");
@@ -64,7 +65,7 @@ class RunicArmasaurTriggeredAbility extends TriggeredAbilityImpl {
 
     @Override
     public boolean checkTrigger(GameEvent event, Game game) {
-        StackAbility stackAbility = (StackAbility) game.getStack().getStackObject(event.getSourceId());
+        StackAbility stackAbility = (StackAbility) game.getStack().getStackObject(event.getTargetId());
         if (stackAbility != null
                 && stackAbility.isNonManaActivatedAbility()
                 && game.getOpponents(this.getControllerId()).contains(stackAbility.getControllerId())

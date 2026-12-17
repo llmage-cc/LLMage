@@ -10,12 +10,14 @@ import mage.game.Game;
 import mage.game.permanent.token.Token;
 import mage.util.CardUtil;
 
+import java.util.Set;
 import java.util.UUID;
 
 /**
  * @author Loki
  */
 public class CreateTokenTargetEffect extends OneShotEffect {
+    private static final long serialVersionUID = -6455969211430859761L; // save-compat pin: pre-1.4.63 corpus
 
     private Token token;
     private DynamicValue amount;
@@ -67,7 +69,7 @@ public class CreateTokenTargetEffect extends OneShotEffect {
     public boolean apply(Game game, Ability source) {
         int value = amount.calculate(game, source, this);
         if (value > 0) {
-            return token.putOntoBattlefield(value, game, source, getTargetPointer().getFirst(game, source), tapped, attacking, (UUID) getValue("playerToAttack"));
+            return token.putOntoBattlefield(value, game, source, getTargetPointer().getFirst(game, source), tapped, attacking, (Set<UUID>) getValue("attackedDefenders"));
         }
         return true;
     }

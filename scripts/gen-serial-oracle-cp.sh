@@ -21,7 +21,15 @@
 # Output: scripts/.serial-oracle-cp.txt (colon-joined jars, consumed by check-serial-uid-drift.sh
 # and check-save-uid-manifest.sh)
 # Usage:  bash scripts/gen-serial-oracle-cp.sh        (from the worktree root or scripts/)
-# Cheap: five offline mvn calls; safe under the shared maven lock.
+# Cheap: five mvn calls; safe under the shared maven lock.
+#
+# The calls must not run `mvn -o` with the bare `dependency:` prefix. A host whose local
+# repository holds every dependency the build just resolved but NOT maven-dependency-plugin —
+# no build step uses it, so nothing ever fetched it — cannot resolve that prefix offline: all
+# five calls warn, the accumulated list is EMPTY, and the check dies with "the dependency
+# classpath is missing or stale", which blames the wrong thing. The calls pin the plugin by
+# full coordinates and resolve it online like the rest of the job; a module that cannot produce
+# a classpath is fatal here, and an empty list is refused instead of written.
 #
 # 2026-10-02 FIX: the filter used to run on the WHOLE one-line colon classpath, so a module whose
 # classpath contains a single /org/mage/*.jar (Mage.Sets, Mage.Server, the plugins — all of them
@@ -34,22 +42,46 @@ cd "$(dirname "$0")/.."
 
 OUT="scripts/.serial-oracle-cp.txt"
 TMP="$(mktemp)"
-trap 'rm -f "$TMP" "$TMP.mod"' EXIT
+TMP_MOD="$TMP.mod"
+TMP_ERR="$TMP.err"
+trap 'rm -f "$TMP" "$TMP_MOD" "$TMP_ERR"' EXIT
 : > "$TMP"
 
+# maven-dependency-plugin by FULL coordinates rather than the `dependency:` prefix: prefix
+# resolution reads the plugin-group metadata in the local repository, so a host that never ran
+# this goal before cannot resolve it even with the plugin jar present. The version is pinned so
+# the produced classpath does not depend on what the repository happens to advertise.
+DEP_PLUGIN="org.apache.maven.plugins:maven-dependency-plugin:3.7.0"
+
 for m in Mage Mage.Common Mage.Sets Mage.Server Mage.Server.Plugins/Mage.Player.AI; do
-  rm -f "$TMP.mod"
-  flock /tmp/xwave-maven.lock \
-    mvn -o -q dependency:build-classpath \
-        -DincludeScope=runtime \
-        -Dmdep.outputFile="$TMP.mod" \
-        -pl "$m" >/dev/null 2>&1 || { echo "WARN: build-classpath failed for $m (offline? module moved?)" >&2; continue; }
-  [ -s "$TMP.mod" ] || { echo "WARN: empty classpath for $m" >&2; continue; }
+  rm -f "$TMP_MOD" "$TMP_ERR"
+  # NO `-o`: the plugin is not part of the build, so a host's local repository can hold every
+  # dependency the build resolved and still not have it. Offline mode then fails all five calls
+  # and previously left an EMPTY classpath for the check to trip over later.
+  if ! flock /tmp/xwave-maven.lock \
+      mvn -q "$DEP_PLUGIN:build-classpath" \
+          -DincludeScope=runtime \
+          -Dmdep.outputFile="$TMP_MOD" \
+          -pl "$m" >"$TMP_ERR" 2>&1; then
+    echo "ERROR: build-classpath failed for $m — refusing to continue with an incomplete" >&2
+    echo "       dependency classpath. Maven said:" >&2
+    sed 's/^/    /' "$TMP_ERR" >&2
+    rm -f "$OUT"
+    exit 2
+  fi
+  [ -s "$TMP_MOD" ] || { echo "ERROR: empty classpath for $m — refusing to continue" >&2; rm -f "$OUT"; exit 2; }
   # tr the colon classpath to one entry per line, THEN drop the module's OWN /org/mage artifact
   # (stale .m2 copies must not shadow target/classes), one entry per line.
-  tr ':' '\n' < "$TMP.mod" | grep -vE '/org/mage/[^/]+/[^/]+/[^/]*\.jar$' | grep -v '^$' >> "$TMP" || true
+  tr ':' '\n' < "$TMP_MOD" | grep -vE '/org/mage/[^/]+/[^/]+/[^/]*\.jar$' | grep -v '^$' >> "$TMP" || true
 done
 
+entries=$(sort -u "$TMP" | grep -c . || true)
+# Zero jars is not a classpath. Writing an empty file used to put the failure one step later,
+# where the check could only guess ("dependency classpath is missing or stale").
+if [ "$entries" -eq 0 ]; then
+  echo "ERROR: no dependency jars resolved — refusing to write an empty $OUT" >&2
+  rm -f "$OUT"
+  exit 2
+fi
 sort -u "$TMP" | paste -sd: - > "$OUT"
-entries=$(tr ':' '\n' < "$OUT" | grep -c . || true)
 echo "Oracle deps CP written: $OUT ($(wc -c < "$OUT") bytes, $entries jars)"

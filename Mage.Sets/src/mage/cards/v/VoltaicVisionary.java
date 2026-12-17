@@ -26,6 +26,7 @@ import java.util.*;
  * @author TheElk801
  */
 public final class VoltaicVisionary extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = -8806377009776117110L; // save-compat pin: 1.4.63V1 corpus
 
     public VoltaicVisionary(UUID ownerId, CardSetInfo setInfo) {
         super(ownerId, setInfo,
@@ -144,6 +145,6 @@ class VoltaicVisionaryWatcher extends Watcher {
                 && game.getState()
                         .getWatcher(VoltaicVisionaryWatcher.class).map
                         .getOrDefault(CardUtil.getCardExileZoneId(game, source), emptySet)
-                        .contains(new MageObjectReference(card, game, -1));
+                        .contains(new MageObjectReference(card.getMainCard(), game, -1));
     }
 }

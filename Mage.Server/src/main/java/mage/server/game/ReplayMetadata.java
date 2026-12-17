@@ -3,9 +3,14 @@ package mage.server.game;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import mage.game.Game;
+import mage.game.Seat;
 import mage.game.Table;
 import mage.game.match.Match;
+import mage.game.match.MatchOptions;
 import mage.game.match.MatchPlayer;
+import mage.players.Player;
+import mage.players.PlayerType;
+import mage.players.net.UserData;
 import org.apache.log4j.Logger;
 
 import java.io.File;
@@ -17,6 +22,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +57,15 @@ import java.util.UUID;
  * Tournament sub-table saves pass a null table (no reachable Match), so their
  * sidecars carry only game-level fields; their browser rows still get
  * names/dates from MatchView (finished-matches list) instead.
+ *
+ * EXTRA FILTER FIELDS (additive): the match block also carries
+ * playerTypes, ratings, timeLimitMin and private when the values are known at
+ * save time. They exist for the replay browser/TV filters; old sidecar files are
+ * never rewritten and consumers treat a missing field as unknown. playerTypes
+ * and ratings are aligned to the "players" array by seat, never by position in
+ * MatchOptions, because Match.addPlayer order follows join order and can differ
+ * from seat order. A value that cannot be stated for every player is omitted
+ * rather than guessed.
  */
 public final class ReplayMetadata {
 
@@ -74,6 +89,14 @@ public final class ReplayMetadata {
      *              null when not reachable — the match block is then omitted
      */
     public static void write(Game game, Table table) {
+        write(game, table, new File(SAVED_DIR));
+    }
+
+    /**
+     * Package-private seam for tests: same write into an explicit directory, so
+     * a test never touches the server's real saved/ folder.
+     */
+    static void write(Game game, Table table, File dir) {
         if (game == null || game.getId() == null) {
             throw new IllegalArgumentException("ReplayMetadata.write called with null game/gameId");
         }
@@ -92,8 +115,9 @@ public final class ReplayMetadata {
             meta.put("tableName", table.getName());
             meta.put("gameType", match.getOptions() != null ? match.getOptions().getGameType() : null);
             meta.put("deckType", match.getOptions() != null ? match.getOptions().getDeckType() : null);
+            List<MatchPlayer> matchPlayers = match.getPlayers();
             List<Map<String, Object>> players = new ArrayList<>();
-            for (MatchPlayer mp : match.getPlayers()) {
+            for (MatchPlayer mp : matchPlayers) {
                 Map<String, Object> p = new LinkedHashMap<>();
                 p.put("name", mp.getName());
                 p.put("wins", mp.getWins());
@@ -102,9 +126,21 @@ public final class ReplayMetadata {
                 players.add(p);
             }
             meta.put("players", players);
+
+            MatchOptions options = match.getOptions();
+            addPlayerTypes(meta, table, matchPlayers);
+            addRatings(meta, options, matchPlayers);
+            if (options != null) {
+                int timeLimitSecs = options.getMatchTimeLimit() != null
+                        ? options.getMatchTimeLimit().getPrioritySecs() : 0;
+                // minutes per player for this table; null (written as JSON null) when unlimited
+                meta.put("timeLimitMin", timeLimitSecs > 0 ? timeLimitSecs / 60 : null);
+                // true only for a password-protected table; an open table is explicitly false
+                meta.put("private", options.getPassword() != null && !options.getPassword().isEmpty());
+            }
         }
 
-        File out = sidecarFile(game.getId());
+        File out = sidecarFile(dir, game.getId());
         File tmp = new File(out.getParentFile(), out.getName() + ".tmp");
         try {
             out.getParentFile().mkdirs();
@@ -123,7 +159,66 @@ public final class ReplayMetadata {
 
     /** Sidecar path for a saved game: saved/<gameId>.json. */
     public static File sidecarFile(UUID gameId) {
-        return new File(SAVED_DIR, gameId.toString() + ".json");
+        return sidecarFile(new File(SAVED_DIR), gameId);
+    }
+
+    static File sidecarFile(File dir, UUID gameId) {
+        return new File(dir, gameId.toString() + ".json");
+    }
+
+    /**
+     * playerTypes in the same order as the sidecar's players array. The type is
+     * read from the seat each player occupies; MatchOptions' list is in seat
+     * order, but Match.getPlayers() is in join order, so indexing one by the
+     * other would label the wrong player on a mixed-type table. Omitted when any
+     * player has no seat (never guess a type).
+     */
+    private static void addPlayerTypes(Map<String, Object> meta, Table table, List<MatchPlayer> matchPlayers) {
+        if (matchPlayers.isEmpty()) {
+            return;
+        }
+        Map<UUID, PlayerType> typeByPlayerId = new HashMap<>();
+        Seat[] seats = table.getSeats();
+        if (seats != null) {
+            for (Seat seat : seats) {
+                if (seat != null && seat.getPlayer() != null) {
+                    typeByPlayerId.put(seat.getPlayer().getId(), seat.getPlayerType());
+                }
+            }
+        }
+        List<String> playerTypes = new ArrayList<>(matchPlayers.size());
+        for (MatchPlayer mp : matchPlayers) {
+            Player player = mp.getPlayer();
+            PlayerType type = player != null ? typeByPlayerId.get(player.getId()) : null;
+            if (type == null) {
+                return;
+            }
+            playerTypes.add(type.name());
+        }
+        meta.put("playerTypes", playerTypes);
+    }
+
+    /**
+     * The rating each player had at save time, in players order. The server
+     * keeps it in the seat's UserData (the same value the lobby shows and the
+     * join rating gate uses): limited rating for a limited table, constructed
+     * otherwise. Omitted as a whole when a player has no UserData, because the
+     * contract is an array of numbers aligned with the players array.
+     */
+    private static void addRatings(Map<String, Object> meta, MatchOptions options, List<MatchPlayer> matchPlayers) {
+        if (options == null || matchPlayers.isEmpty()) {
+            return;
+        }
+        List<Integer> ratings = new ArrayList<>(matchPlayers.size());
+        for (MatchPlayer mp : matchPlayers) {
+            Player player = mp.getPlayer();
+            UserData userData = player != null ? player.getUserData() : null;
+            if (userData == null) {
+                return;
+            }
+            ratings.add(options.isLimited() ? userData.getLimitedRating() : userData.getConstructedRating());
+        }
+        meta.put("ratings", ratings);
     }
 
     private static String iso(Date d) {

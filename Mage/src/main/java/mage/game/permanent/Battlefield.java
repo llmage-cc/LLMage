@@ -17,13 +17,33 @@ import java.util.stream.Collectors;
  */
 public class Battlefield implements Serializable {
 
+    /**
+     * Pinned to the pre-drift computed value (2026-11-09). The board-update epoch below is a
+     * transient field, but the default serialVersionUID still hashes the field table, so adding
+     * it would otherwise orphan every .game save that carries a Battlefield
+     * (see scripts/serial-uid-manifest.txt).
+     */
+    private static final long serialVersionUID = 6835703010227410428L;
+
     private final Map<UUID, Permanent> field = new LinkedHashMap<>();
     private final Map<UUID, Permanent> permanentsEntering = new LinkedHashMap<>();
+
+    /**
+     * Monotonic count of permanent entries/leaves, used by the game thread to decide when a
+     * board update must be pushed to the clients instead of waiting for the next priority shift.
+     * <p>
+     * Runtime bookkeeping, not game state: the copy constructor deliberately does not copy it,
+     * it is transient so it never enters a .game replay file, and GameState.restore carries the
+     * live value forward, so undo/rollback cannot rewind the counter and suppress a pending
+     * update.
+     */
+    private transient int changeEpoch = 0;
 
     public Battlefield() {
     }
 
     protected Battlefield(final Battlefield battlefield) {
+        // changeEpoch is runtime bookkeeping (see field comment), do NOT copy it here
         for (Entry<UUID, Permanent> entry : battlefield.field.entrySet()) {
             field.put(entry.getKey(), entry.getValue().copy());
         }
@@ -135,7 +155,27 @@ public class Battlefield implements Serializable {
     }
 
     public void addPermanent(Permanent permanent) {
-        field.put(permanent.getId(), permanent);
+        if (field.put(permanent.getId(), permanent) == null) {
+            // only a real entry counts as a battlefield change (re-put of the same id is not)
+            changeEpoch++;
+        }
+    }
+
+    /**
+     * @return runtime counter of permanent entries/leaves, see the changeEpoch field comment.
+     */
+    public int getChangeEpoch() {
+        return changeEpoch;
+    }
+
+    /**
+     * Carries the runtime change counter from the live battlefield onto this (restored) one.
+     * GameState.restore replaces the live battlefield with a saved copy, and Battlefield.copy()
+     * intentionally drops the counter; without this carry-over an undo/rollback would reset it
+     * and the next board update would be suppressed as already delivered.
+     */
+    public void keepChangeEpochFrom(Battlefield liveBattlefield) {
+        this.changeEpoch = liveBattlefield.changeEpoch;
     }
 
     /**
@@ -151,7 +191,9 @@ public class Battlefield implements Serializable {
     }
 
     public void removePermanent(UUID key) {
-        field.remove(key);
+        if (field.remove(key) != null) {
+            changeEpoch++;
+        }
     }
 
     /**

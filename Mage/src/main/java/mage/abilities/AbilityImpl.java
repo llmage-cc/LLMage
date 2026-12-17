@@ -60,6 +60,7 @@ import java.util.stream.Collectors;
  * @author BetaSteward_at_googlemail.com
  */
 public abstract class AbilityImpl implements Ability {
+    private static final long serialVersionUID = -1664687918604652461L; // save-compat pin: pre-1.4.63 corpus
 
     private static final Logger logger = Logger.getLogger(AbilityImpl.class);
     private static final ThreadLocalStringBuilder threadLocalBuilder = new ThreadLocalStringBuilder(100);
@@ -530,6 +531,7 @@ public abstract class AbilityImpl implements Ability {
             switch (((SpellAbility) this).getSpellAbilityCastMode()) {
                 case FLASHBACK:
                 case HARMONIZE:
+                case BEAM_ME_UP:
                 case MADNESS:
                 case TRANSFORMED:
                 case DISTURB:
@@ -1894,7 +1896,7 @@ public abstract class AbilityImpl implements Ability {
             throw new IllegalStateException("Target adjuster being added but no targets are set!");
         }
         this.targetAdjuster = targetAdjuster;
-        this.targetAdjuster.addDefaultTargets(this);
+        this.targetAdjuster.addDefaultTargets(this.getTargets().isEmpty() ? null : this.getTargets().get(0));
         return this;
     }
 

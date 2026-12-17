@@ -46,6 +46,7 @@ import java.util.stream.Collectors;
  * @author nantuko, JayDi85
  */
 public class ComputerPlayer6 extends ComputerPlayer {
+    private static final long serialVersionUID = -4205604512629968178L; // save-compat pin: 1.4.63V1 corpus
 
     private static final Logger logger = Logger.getLogger(ComputerPlayer6.class);
 
@@ -868,8 +869,7 @@ public class ComputerPlayer6 extends ComputerPlayer {
     protected boolean allPassed(Game game) {
         for (Player player : game.getPlayers().values()) {
             if (!player.isPassed()
-                    && !player.hasLost()
-                    && !player.hasLeft()) {
+                    && player.isInGame()) {
                 return false;
             }
         }

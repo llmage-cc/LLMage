@@ -93,6 +93,7 @@ public class ReplicateTest extends CardTestPlayerBase {
         setChoice(playerA, true); // replicate 2
         setChoice(playerA, false); // stop
         //
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, false); // don't change target 1
         setChoice(playerA, false); // don't change target 2
 

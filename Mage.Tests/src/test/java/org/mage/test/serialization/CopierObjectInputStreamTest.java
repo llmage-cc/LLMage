@@ -22,8 +22,6 @@ import static org.junit.Assert.assertTrue;
  * returned null, so the JDK raised {@code ClassNotFoundException: null class} and the real
  * class name only reached stderr — which made a missing player-type class look like an
  * incompatible build during the replay campaign.
- *
- * @author wave1021
  */
 public class CopierObjectInputStreamTest {
 

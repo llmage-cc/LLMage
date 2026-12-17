@@ -13,6 +13,7 @@ import mage.game.permanent.Permanent;
  * @author North
  */
 public class AtTheBeginOfNextEndStepDelayedTriggeredAbility extends DelayedTriggeredAbility {
+    private static final long serialVersionUID = -5121679490230402090L; // save-compat pin: 1.4.63V1 corpus
 
     private final TargetController targetController;
     private final Condition condition;
@@ -58,7 +59,7 @@ public class AtTheBeginOfNextEndStepDelayedTriggeredAbility extends DelayedTrigg
                 }
                 break;
             case OPPONENT:
-                if (!game.getOpponents(this.getControllerId()).contains(event.getPlayerId())) {
+                if (!game.getOpponents(this.getControllerId(), false).contains(event.getPlayerId())) {
                     return false;
                 }
                 break;

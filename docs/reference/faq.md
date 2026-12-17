@@ -38,7 +38,7 @@ Yes. Human-versus-human games, the built-in MAD and Monte Carlo AI seats, and dr
 
 ## Can I use the web client with an official XMage server?
 
-Yes, with the stock build. That build compiles the LLM relay out of the proxy and tree-shakes the LLM interface out of the frontend, so it carries no LLM code and connects to official servers. The LLMage build also connects, but the server reports that it has no LLM support, so the LLM tab and LLM seat options are hidden. See [Web client](../player-guide/web-client.md).
+Yes, with the stock build. That build compiles the LLM relay out of the proxy and tree-shakes the LLM interface out of the frontend, so it carries no LLM code and connects to official servers. The LLMage build also connects, and the server reports that it has no LLM support, so the LLM tab and LLM seat options are hidden. Either build needs the server on the same release, because the version check is exact (see [Wire compatibility](../developer-guide/wire-compatibility.md)); the fork tracks the upstream release it is merged with. See [Web client](../player-guide/web-client.md).
 
 ## Which Java version do I need?
 
@@ -62,7 +62,7 @@ Yes. Use `\botgame --llm2` in chat, or create a table and set both seats to `Com
 
 ## Can I pick the bot's name and personality?
 
-Yes. Each game assigns names from a 100-name pool; 35 of them map to a written personality and playstyle that can be injected into the system prompt, and the rest get a generic one. You can pin a name per seat, force a personality, or turn the personality section off entirely.
+Yes. Generated bot names come from the 35-name personality registry. Personality injection is off by default: enable **Personality Enabled** to add the selected or name-derived character sketch and playstyle to the system prompt. You can also pin the display name without enabling personality injection.
 
 ## Does the LLM see my hand or other hidden information?
 

@@ -25,6 +25,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public final class WolfkinOutcast extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = 9170275338890267651L; // save-compat pin: 1.4.63V1 corpus
 
     private static final FilterPermanent filter = new FilterControlledPermanent("you control a Wolf or Werewolf");
     private static final FilterPermanent filter2 = new FilterControlledPermanent("Wolf or Werewolf you control");
@@ -57,7 +58,7 @@ public final class WolfkinOutcast extends TransformingDoubleFacedCard {
 
         // This spell costs {2} less to cast if you control a Wolf or Werewolf.
         this.getLeftHalfCard().addAbility(new SimpleStaticAbility(
-                Zone.ALL, new SpellCostReductionSourceEffect(2, condition).setCanWorksOnStackOnly(true))
+                Zone.ALL, new SpellCostReductionSourceEffect(2, condition))
                 .setRuleAtTheTop(true)
                 .addHint(hint)
         );

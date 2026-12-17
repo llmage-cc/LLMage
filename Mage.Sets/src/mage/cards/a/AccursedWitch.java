@@ -33,6 +33,7 @@ import java.util.UUID;
  * @author halljared
  */
 public final class AccursedWitch extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = -5287322319836443625L; // save-compat pin: 1.4.63V1 corpus
 
     private static final FilterCard filter = new FilterCard("spells");
 
@@ -112,7 +113,7 @@ class AccursedWitchReturnTransformedEffect extends OneShotEffect {
         }
 
         game.getState().setValue(TransformingDoubleFacedCard.VALUE_KEY_ENTER_TRANSFORMED + source.getSourceId() + card.getZoneChangeCounter(game), Boolean.TRUE);
-        game.getState().setValue("attachTo:" + card.getOtherSide().getId(), attachTo.getId());
+        AttachEffect.setAttachTo(game, card.getOtherSide().getId(), attachTo.getId());
         if (controller.moveCards(card, Zone.BATTLEFIELD, source, game)) {
             attachTo.addAttachment(card.getOtherSide().getId(), source, game);
         }

@@ -69,7 +69,10 @@ public class LLMWebSeatAutoRenameTest extends CardTestPlayerBaseLLM {
                     // keep the assessment prompt cached (TestLLMPlayer.chooseMulligan
                     // never calls ensureGamePlan, so it is never consumed) — this test
                     // asserts on the cached text built by useDeck().
-                    .deckAssessmentEnabled(true);
+                    .deckAssessmentEnabled(true)
+                    // Personality is OFF by default since 2026-11-05; this test
+                    // pins the opt-in path that the web UI seat panel offers.
+                    .personalityEnabled(true);
             llmPlayer.reconnect();
             // Inject AFTER reconnect — reconnect() replaces the client wholesale.
             NoOpLLMClient stub = new NoOpLLMClient(llmPlayer.getLLMConfig());

@@ -32,6 +32,7 @@ import java.util.stream.Collectors;
  * @author BetaSteward_at_googlemail.com
  */
 public class ManaCostsImpl<T extends ManaCost> extends ArrayList<T> implements ManaCosts<T> {
+    private static final long serialVersionUID = -219849562335621112L; // save-compat pin: 1.4.63V1 corpus
 
     protected final UUID id;
     protected String text = null;
@@ -416,7 +417,8 @@ public class ManaCostsImpl<T extends ManaCost> extends ArrayList<T> implements M
     private void handleForcedToPayOnlyForCurrentPayment(Game game, ManaPool pool, ManaCosts referenceCosts) {
         // for Word of Command
         if (pool.isForcedToPay()) {
-            if (referenceCosts != null && this.getText().equals(referenceCosts.getText())) {
+            // if a special mana payment (convoke) paid the whole cost, don't undo it
+            if (referenceCosts != null && !isPaid() && this.getText().equals(referenceCosts.getText())) {
                 UUID playerId = pool.getPlayerId();
                 Player player = game.getPlayer(playerId);
                 if (player != null) {

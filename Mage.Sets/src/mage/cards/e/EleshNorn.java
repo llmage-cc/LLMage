@@ -32,6 +32,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public final class EleshNorn extends TransformingDoubleFacedCard {
+    private static final long serialVersionUID = 3172174906815993550L; // save-compat pin: 1.4.63V1 corpus
 
     private static final FilterControlledPermanent filter = new FilterControlledCreaturePermanent("other creatures");
     private static final FilterPermanent argentFilter = new FilterPermanent("other permanents except for artifacts, lands, and Phyrexians");
@@ -136,6 +137,8 @@ class TheArgentEtchingsEffect extends OneShotEffect {
         for (int i = 0; i < 5; i++) {
             IncubateEffect.doIncubate(2, game, source);
         }
+        // enter triggers must see the Incubator tokens before they transform
+        game.processAction();
         for (Permanent permanent : game.getBattlefield().getActivePermanents(
                 filter, source.getControllerId(), source, game
         )) {

@@ -22,7 +22,9 @@ A seat sends `POST` requests to the endpoint exactly as configured. Three requir
 - Streaming is on by default; a provider that buffers the whole answer still works.
 
 Temperature is omitted unless a seat overrides it, so the provider's default applies. Output length
-follows the `max_tokens` settings below; with no cap the field is omitted and the provider decides.
+follows the `max_tokens` settings below; with no `max_tokens` cap the field is omitted unless the
+request carries a reasoning budget (thinking enabled on an Ollama-classified endpoint or in
+`budget` mode), in which case the codec reserves answer room with `max_tokens = reasoning budget × 2`.
 
 ## Provider recipes
 
@@ -61,7 +63,7 @@ either step aborts seat creation, not the game.
 | `xmage.llm.stream` | `LLM1_STREAM` | `true` | Stream tokens as they arrive. |
 | `xmage.llm.verbose` | `LLM1_VERBOSE` | `false` in code; the launcher forces `true` | Log full prompts and responses. |
 | `xmage.llm.transcript_dir` | — | `none` in code; the launcher passes `gamelogs` | Write one transcript file per game and seat. Set `llmTranscriptDir` in `config.xml` or this property. |
-| `xmage.llm.max_tokens` | `LLM_MAX_TOKENS` | `0`; the launcher sets `65536` | Cap on total output, reasoning included. `0` omits the field. |
+| `xmage.llm.max_tokens` | `LLM_MAX_TOKENS` | `0`; the launcher sets `65536` | Cap on total output, reasoning included. `0` omits the field unless a reasoning budget is emitted (see above). |
 
 The `xmage.llm2.*` names mirror these. There is no third seat: LLM-versus-LLM games use two.
 
@@ -74,11 +76,11 @@ The `xmage.llm2.*` names mirror these. There is no third seat: LLM-versus-LLM ga
 | `xmage.llm.thinking_dialect` | `LLM1_THINKING_DIALECT` | `effort` | `effort` sends `reasoning_effort`; `budget` sends `thinking.budget_tokens`. |
 | `xmage.llm.thinking_budget_tokens` | `LLM1_THINKING_BUDGET` | `16000,8000,4000,1000` | Budget ladder used in `budget` mode. |
 | `xmage.llm.thinking_max_tokens` | `LLM1_THINKING_MAX_TOKENS` | `32768` | Hard cap on reasoning tokens in `effort` mode. `0` disables the cap. |
-| `xmage.llm.terse_answer_stop` | `LLM1_TERSE_STOP` | `true` | Sends `stop: ["\n"]` on prompts with a strict answer format. |
+| `xmage.llm.terse_answer_stop` | `LLM1_TERSE_STOP` | `true` | On non-thinking seats with no REASON-line request, sends a first-line stop on strict-format prompts. Never sent while thinking is enabled. |
 | `xmage.llm.skip_thinking_probe` | `LLM1_SKIP_PROBE` | `false` | Skips the startup probe. For automated environments with no live endpoint. |
 | `xmage.llm.ask_reason` | `LLM1_ASK_REASON` | `false` | Asks for an extra `REASON:` line after the answer. |
 | `xmage.llm.concede_enabled` | `LLM1_CONCEDE` | `true` in code, `false` in the launcher | Allows the seat to concede. |
-| `xmage.llm.personality_enabled` | `LLM1_PERSONALITY_ENABLED` | `true` in code, `false` in the launcher | Injects a personality into the system prompt. |
+| `xmage.llm.personality_enabled` | `LLM1_PERSONALITY_ENABLED` | `false` in code and the launcher; enable it per seat | Injects a personality into the system prompt. |
 | `xmage.llm.personality_name` | `LLM1_PERSONALITY_NAME` | none | Forces a specific personality instead of deriving one from the bot name. |
 | `xmage.llm.bot_name` | `LLM1_NAME` | none | Forces a specific seat name instead of a generated one. |
 
@@ -134,7 +136,9 @@ The `xmage.llm.key` property exists for automated tests only. Do not set it in p
 
 The web client can list models from an endpoint instead of requiring a typed name. The proxy tries
 the Ollama tag list first and falls back to the OpenAI-compatible model list, sending the key as a
-bearer token. A failed lookup returns an empty list rather than an error dialog.
+bearer token. A failed lookup is reported to the browser as a `models_error` frame (shown in the
+seat form), not as a crash; an empty result arrives as `models_error` with 'No models found at
+endpoint'.
 
 The proxy only dials hosts on its model allowlist, which defaults to loopback. Add a remote
 provider before fetching from it:
@@ -190,9 +194,7 @@ Multi-turn reasoning on Anthropic carries each assistant turn's thinking blocks 
 the next request. The engine stores the raw blocks with the message and replays them; a turn that
 has lost its blocks fails loudly instead of dropping history the provider would reject.
 
-The terse-answer stop follows the dialect: `stop: ["\n"]` on chat-completions,
-`stop_sequences: ["\n"]` on anthropic-messages, and a client-side first-line cut on
-openai-responses, which has no stop parameter.
+When terse stop is active — only for a non-thinking seat with no REASON-line request — it follows the dialect: `stop: ["\n"]` on chat-completions, `stop_sequences: ["\n"]` on anthropic-messages, and a client-side first-line cut on openai-responses, which has no stop parameter.
 
 The startup probe builds, sends, and parses through the configured dialect, so a valid Responses
 or Anthropic configuration passes at table join and an invalid one fails there.
@@ -224,7 +226,9 @@ whole output budget to the answer.
 
 ## Retries and rate limits
 
-A decision is attempted up to five times.
+A decision is attempted up to five times when the server holds the key. On an action-number prompt with reasoning but an empty answer channel, recovery first accepts an action only when non-truncated reasoning unambiguously selects one offered ID. Otherwise it sends at most one corrective prompt per decision, restating the original decision and exact action list; the retry ladder cannot multiply that call. Empty-answer diagnostics report returned reasoning, billed reasoning tokens, or billed completion tokens when available rather than assuming that hidden reasoning was absent.
+
+A client-key seat is answered by the browser instead. The browser's retryable flag controls provider retries; a browser timeout or missing live session does not enter the five-attempt ladder. Sideboard delivery is the narrow exception: an undelivered prompt is re-sent after 2/4/8/16/30/30-second waits within one 90-second budget shared by the whole sideboard phase. A delivered prompt that times out, or a provider error, does not use this recovery.
 
 | Attempt | Behaviour after an empty answer |
 |---|---|
@@ -232,14 +236,11 @@ A decision is attempted up to five times.
 | 2 | Same effort plus a nudge to answer in the expected format. |
 | 3 and 4 | Descend one effort level per attempt, with the nudge. |
 | 5 | Thinking disabled for this call. |
-| exhausted | The decision fails with an error in the log. No move is invented. |
+| exhausted | The error is logged. Ordinary priority takes the legal pass fallback; callbacks without a legal pass forfeit the seat. No move is invented. |
 
-Only empty answers walk the ladder. Infrastructure failures retry at the original effort.
+Only empty answers walk the ladder. Infrastructure failures retry at the original effort. A client-key provider failure is retried only when the browser reports it as retryable (a 429 or 5xx status); the provider's `Retry-After` header never reaches the server on that path, so the backoff is always the built-in one.
 
-HTTP failures follow a separate rule: rate limits and server errors (429, 500, 502, 503, 504) retry
-after 2, 4, 8, and 16 seconds, and a provider's `Retry-After` header wins. Other client errors
-(400, 401, 403, 404) are terminal: retrying a bad key or model name only burns the game clock. A
-call may take up to ten minutes by default; raise the timeout only for models that need it.
+Direct HTTP failures retry only for 429, 500, 502, 503, and 504, after 2, 4, 8, and 16 seconds unless `Retry-After` overrides the delay. Other client errors (400, 401, 403, 404) and other server statuses are terminal. A call may take up to ten minutes by default; raise the timeout only for models that need it.
 
 ## Per-seat overrides
 

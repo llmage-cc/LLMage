@@ -32,7 +32,7 @@ The request contract of the default `chat-completions` dialect is:
 | Thinking, `effort` dialect | Bare `reasoning_effort` on strict gateways; a `thinking` object on Ollama-classified endpoints |
 | Thinking, `budget` dialect | `thinking: {type: "enabled", budget_tokens: N}` on any endpoint |
 | Response | `choices[0].message.content`; reasoning in `reasoning_content` or the provider's thinking field; `usage`; `finish_reason` |
-| Errors | 429 and 5xx are retryable; other 4xx fail immediately |
+| Errors | Direct-provider 429, 500, 502, 503, and 504 are retryable; other direct 4xx and 5xx fail immediately. Browser-key calls use the browser's retryable flag. |
 
 Endpoint classification is a heuristic: a URL containing `ollama` or the port `11434` is treated as Ollama; everything else is treated as a strict OpenAI-compatible gateway. The same rule exists in the engine (`LLMConfig.isOllamaEndpoint`) and in the proxy (`ThinkingShapeClassifier`). If you change the rule, change both or the setup-time warning in the web UI will disagree with the request the engine actually sends.
 
@@ -76,7 +76,7 @@ Guidelines:
 4. When adding a new decision header, add the matching instruction to the system prompt and a validator that rejects out-of-range answers.
 5. Test with a scripted client that returns a known answer, not with a live model. `LLMCardTextOnceTest`, `LLMCanonicalModeNumberingTest`, and `LLMActionNumberRangeTest` show the pattern.
 
-A prompt change that breaks format compliance usually shows up as repeated correction prompts, then empty answers, then a terminal concede. Check the transcript before changing retry policy: the model may be answering a question the prompt no longer asks.
+A prompt change that breaks format compliance usually shows up as correction prompts and empty answers, then a callback-specific loud pass or forfeit. Check the transcript before changing retry policy: the model may be answering a question the prompt no longer asks.
 
 ## Adding a player type
 

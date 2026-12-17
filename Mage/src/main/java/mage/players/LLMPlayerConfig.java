@@ -141,7 +141,7 @@ public class LLMPlayerConfig implements Serializable {
         c.verboseLogging = false;
         c.deckAssessmentEnabled = true;
         c.concedeEnabled = true;
-        c.personalityEnabled = true;
+        c.personalityEnabled = false; // OFF by default: opt in per seat
         // personalityName: null — auto-detect from bot name
         // Conversation limits — 0 = unlimited (infinity), mirrors LLMConfig
         // defaults. 0 is a value the dialog spinner can

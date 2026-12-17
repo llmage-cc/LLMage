@@ -1489,7 +1489,12 @@ public final class CardUtil {
         if (cardToCast == null) {
             return cards;
         }
-        if (cardToCast instanceof CardWithHalves) {
+        if (cardToCast instanceof TransformingDoubleFacedCard) {
+            // A transforming DFC is cast as its front face only: its back face is not
+            // a separate spell and must not be offered as another castable component.
+            // Modal DFCs (a separate spell per face) and split cards keep both halves.
+            cards.add(((TransformingDoubleFacedCard) cardToCast).getLeftHalfCard());
+        } else if (cardToCast instanceof CardWithHalves) {
             cards.add(((CardWithHalves) cardToCast).getLeftHalfCard());
             cards.add(((CardWithHalves) cardToCast).getRightHalfCard());
         } else if (cardToCast instanceof CardWithSpellOption) {

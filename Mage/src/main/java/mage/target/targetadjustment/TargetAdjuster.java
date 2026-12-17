@@ -2,6 +2,7 @@ package mage.target.targetadjustment;
 
 import mage.abilities.Ability;
 import mage.game.Game;
+import mage.target.Target;
 
 import java.io.Serializable;
 
@@ -10,17 +11,16 @@ import java.io.Serializable;
  */
 @FunctionalInterface
 public interface TargetAdjuster extends Serializable {
+    public static final long serialVersionUID = -520595451274647874L; // save-compat pin: 1.4.63V1 corpus
 
     // Warning: This is not Copyable, do not use changeable data inside (only use static objects like Filter)
     // Note: in playability check for cards, targets are not adjusted.
     void adjustTargets(Ability ability, Game game);
 
     /**
-     * Add default blueprint target to the ability
+     * Set the blueprint target from the first target of the ability or effect using this adjuster (null if it has none).
+     * Called once at setup. Copies of that ability or effect share the adjuster, so the blueprint must not change after.
      */
-    default void addDefaultTargets(Ability ability) {
-    }
-
-    default void clearDefaultTargets() {
+    default void addDefaultTargets(Target firstTarget) {
     }
 }

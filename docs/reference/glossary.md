@@ -15,7 +15,7 @@ The vocabulary used across this wiki. Terms are grouped by subject; within each 
 | **Upstream** | The original XMage project. Material described as inherited or stock comes from there; this wiki documents the fork's additions. |
 | **Stock build** | A build of the web proxy and frontend with the LLM code compiled out. It connects to official XMage servers and shows neutral branding. |
 | **LLMage build** | A build with the LLM relay and LLM interface included. Required for LLM seats in the browser client. |
-| **Minimal build** | The default Maven output when no profile is given: the proxy with the LLM relay compiled out to a stub. Used mainly by unit tests. |
+| **Minimal build** | The proxy flavor built with `-Pwebui` and no flavor profile (`-Pllmage`/`-Pstock` unset): the proxy with the LLM relay compiled out to a stub. Used mainly by unit tests. |
 
 ## Playing a game
 
@@ -45,15 +45,15 @@ The vocabulary used across this wiki. Terms are grouped by subject; within each 
 | **Model** | The identifier the provider uses for the language model, for example a name with a size or variant suffix. Set per seat. |
 | **Endpoint** | The provider URL the seat posts to — chat-completions by default; the openai-responses and anthropic-messages dialects derive their own paths from it. Any OpenAI-compatible service works. |
 | **Personality** | A written character description and playstyle instruction attached to a bot name and injected into the system prompt when enabled. |
-| **Name pool** | The 100 bot names the server assigns from. Thirty-five map to a written personality, the rest to a generic one, and names are unique within a game. |
+| **Name pool** | The 35 registered personality names the server assigns from, with duplicates avoided within a game. Using a name does not enable its personality prose. |
 | **Gameplan** | The short strategy the model writes after reading its decklist, before the first turn. It stays in the system prompt for the rest of the game. |
-| **System prompt** | The standing instructions sent with every request: rules for the answer format, the full decklist, the gameplan, and the personality section. |
+| **System prompt** | The standing instructions sent with every request: rules for the answer format, the full decklist, the gameplan, and a personality section only when explicitly enabled. |
 | **Thinking dialect** | The shape of the reasoning request: `effort` sends a reasoning-effort level, `budget` sends a token budget for thinking. |
 | **Reasoning effort** | A named level (`low`, `medium`, `high`, `max`) asking the model to think harder. The model must accept the level; the startup probe checks this. |
 | **Thinking budget** | A token allowance for reasoning, used in the `budget` dialect. |
 | **Effort ladder** | The ordered list of effort levels the player descends when a model returns no answer, one rung per retry. |
 | **Reasoning cap** | A hard limit on reasoning tokens in effort mode, so a thinking loop cannot consume the whole output budget. |
-| **Terse stop** | A stop sequence on validated prompts that cuts the answer at the first newline, so trailing text never reaches the parser. |
+| **Terse stop** | A stop sequence on strict-format prompts for non-thinking seats without a REASON-line request; it cuts the answer at the first newline. Thinking-enabled seats never receive it. |
 | **Context window** | The number of tokens a model can accept in one request. Detected from the provider when possible, set manually otherwise. |
 | **Conversation memory** | The running history of prompts and answers kept for a seat. Limits can cap exchanges, characters, or stored reasoning. |
 | **Summarization** | Compression of older conversation into a short narrative when the history approaches a fraction of the context window. |

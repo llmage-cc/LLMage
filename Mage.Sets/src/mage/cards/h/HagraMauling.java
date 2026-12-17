@@ -27,6 +27,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public final class HagraMauling extends ModalDoubleFacedCard {
+    private static final long serialVersionUID = 8357327455262332871L; // save-compat pin: 1.4.63V1 corpus
 
     private static final Hint hint = new ConditionHint(
             HagraMaulingCondition.instance, "An opponent controls no basic lands"
@@ -44,7 +45,7 @@ public final class HagraMauling extends ModalDoubleFacedCard {
 
         // This spell costs {1} less to cast if an opponent controls no basic lands.
         this.getLeftHalfCard().addAbility(new SimpleStaticAbility(
-                Zone.ALL, new SpellCostReductionSourceEffect(1, HagraMaulingCondition.instance).setCanWorksOnStackOnly(true)
+                Zone.ALL, new SpellCostReductionSourceEffect(1, HagraMaulingCondition.instance)
         ).setRuleAtTheTop(true));
 
         // Destroy target creature.

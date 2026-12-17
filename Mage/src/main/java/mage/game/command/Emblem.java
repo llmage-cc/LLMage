@@ -29,6 +29,7 @@ import java.util.UUID;
  * @author nantuko
  */
 public abstract class Emblem extends CommandObjectImpl {
+    private static final long serialVersionUID = -5727476973695826657L; // save-compat pin: 1.4.63V1 corpus
 
     private static final ManaCosts emptyCost = new ManaCostsImpl<>();
 
@@ -41,6 +42,7 @@ public abstract class Emblem extends CommandObjectImpl {
 
     public Emblem(String name) {
         super(name);
+        this.frameStyle = FrameStyle.M15_NORMAL;
     }
 
     protected Emblem(final Emblem emblem) {

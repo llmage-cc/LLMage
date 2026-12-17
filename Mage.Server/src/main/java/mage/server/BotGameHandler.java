@@ -294,6 +294,7 @@ public class BotGameHandler {
 
                 controller.getMatch().addPlayer(botPlayer, deck);
                 controller.getTable().joinTable(botPlayer, seats[i]);
+                controller.markJoined();
             }
 
             // Transition state from READY_TO_START to STARTING so startMatch() works
@@ -407,8 +408,10 @@ public class BotGameHandler {
         String askReasonStr = System.getProperty(isSecondLlm ? "xmage.llm2.ask_reason" : "xmage.llm.ask_reason", "false");
         setConfigField(config, "askReason", Boolean.parseBoolean(askReasonStr));
 
-        // Personality from system property (both LLMs, with cascade)
-        String persEnabled = System.getProperty(isSecondLlm ? "xmage.llm2.personality_enabled" : "xmage.llm.personality_enabled", "true");
+        // Personality from system property (both LLMs, with cascade). Default OFF:
+        // personalities add prompt noise and can confound model-vs-model
+        // comparison; enable explicitly when wanted.
+        String persEnabled = System.getProperty(isSecondLlm ? "xmage.llm2.personality_enabled" : "xmage.llm.personality_enabled", "false");
         setConfigField(config, "personalityEnabled", Boolean.parseBoolean(persEnabled));
         String persName = System.getProperty(isSecondLlm ? "xmage.llm2.personality_name" : "xmage.llm.personality_name");
         if (persName != null)

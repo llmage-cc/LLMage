@@ -24,7 +24,9 @@ default is `Mage.Server/config/config.xml`.
 Two copies ship in the tree. `Mage.Server/config/config.xml` is the development configuration and
 enables replays. `Mage.Server/release/config/config.xml` is the packaged release configuration and
 disables them. Pick one as authoritative, point `XMAGE_CONFIG_PATH` at it, and edit only that copy.
-A release deploy refreshes the release copy, so local edits made there can be overwritten.
+A release deploy does not modify `Mage.Server/release/config/config.xml` (it stages JARs only);
+edit the authoritative copy in git. (`Mage.Server/config/config.rig.xml` is a third tracked
+configuration used by the detached rig launcher.)
 
 The file is read by a plain XML unmarshaller with no schema validation. A malformed document fails
 to load with a parse error naming the file; a missing attribute is not caught there and surfaces
@@ -80,9 +82,10 @@ These attributes live on the `<server>` element.
 | `saveGameActivated` | `true` (dev), `false` (release) | Enables saving finished games to `saved/` and, with it, game-log capture. Set it explicitly. |
 | `authenticationActivated` | `false` | `false` runs in guest mode; `true` requires registration. |
 
-`saveGameActivated` has a second effect that is easy to miss: the server only accumulates the
-in-game log when saving is on. Turning saving off also turns off the Game Log tab in the replay
-viewer for every game, including games played with LLM seats.
+`GameController` also enables in-game log capture for every game when
+`saveGameActivated` is true, so the replay viewer's Game Log has content. Games with an LLM seat
+enable capture in `LLMPlayer.useDeck()` for prompt context regardless of saving. With saving off
+there are no saved replays, so the replay viewer has no Game Log to show.
 
 ## Authentication
 
@@ -114,9 +117,10 @@ Five lists select what the server can host: `<playerTypes>`, `<gameTypes>`, `<to
 `jar` attribute is a bare file name resolved from the `plugins/` directory, not a path.
 
 The server resolves those files through `plugins/`, which is populated with symlinks to the built
-release JARs. `scripts/bootstrap-plugins.sh` recreates every link from the JARs under
-`Mage.Server/release/lib/` and fails loudly on a dangling link. Run it after every deploy and
-before the first start on a fresh checkout.
+release JARs. `scripts/bootstrap-plugins.sh` recreates every link from the
+game/tournament/deck/player JARs under `Mage.Server/release/lib/` and the
+`mage-player-*.jar` files under `Mage.Server/release/plugins/` and fails loudly on a dangling
+link. Run it after every deploy and before the first start on a fresh checkout.
 
 Symptoms of a missing or stale link:
 
@@ -221,7 +225,7 @@ command line by any local user.
 | `LLM1_KEY`, `LLM2_KEY` | server process | Provider keys. Exported, never passed as flags. |
 | `LLM_CONV_THINK_CHARS_PER_MSG` | server launcher | Conversation memory limits. The launcher hardcodes `LLM_CONV_MAX_EXCHANGES=0` and `LLM_CONV_MAX_CHARS=0`; `0` means unlimited. |
 | `LLM_SUMMARIZE_CONTEXT_RATIO`, `LLM_SUMMARIZE_TARGET_RATIO`, `LLM_SUMMARIZE_KEEP_EXCHANGES` | server launcher | Summarization thresholds. Launcher constants (`0.5`, `0.25`, `5`), not read from the environment. |
-| `LLM1_EFFORT_LEVELS`, `LLM2_EFFORT_LEVELS` | server launcher | Retry descent ladder for empty answers. The output cap is the launcher constant `LLM_MAX_TOKENS=65536`. |
+| `LLM1_EFFORT_LEVELS`, `LLM2_EFFORT_LEVELS` | server launcher | Environment-overridable retry descent ladders for empty answers. `LLM_MAX_TOKENS=65536` and `LLM2_MAX_TOKENS=65536` are fixed per-seat output-cap assignments; edit them in the script. |
 | `XMAGE_KEY_FILE` | hosted launcher | File containing the provider key. Must live outside the repository. |
 | `XMAGE_LLM_PROVIDER`, `XMAGE_LLM_ENDPOINT`, `XMAGE_LLM_MODEL`, `XMAGE_LLM_EFFORT` | hosted launcher | Provider preset and its overrides. |
 | `WEBPROXY_AUTH_TOKEN` | web proxy | Shared secret required on connect. |

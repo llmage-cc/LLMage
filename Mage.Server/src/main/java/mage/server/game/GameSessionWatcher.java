@@ -150,8 +150,17 @@ public class GameSessionWatcher {
         }
     }
 
-    static public GameView generateDefaultGameViewForWatcher(Game game) {
-        return new GameView(game.getState(), game, null, UUID.randomUUID());
+    /**
+     * First view a new watcher receives; it is also the cached seed refreshed on every
+     * game-thread update (see GameController.refreshWatcherDefaultGameView). It must carry
+     * the same fork fields the watcher's own getGameView() adds, or the first GAME_INIT
+     * omits them until the next real update.
+     */
+    static public GameView generateDefaultGameViewForWatcher(Game game, boolean llmChatPublic) {
+        GameView gameView = new GameView(game.getState(), game, null, UUID.randomUUID());
+        gameView.setLlmChatPublic(llmChatPublic);
+        processLLMDebugData(game, gameView);
+        return gameView;
     }
 
     public GameView getGameView() {

@@ -16,7 +16,7 @@ Failures in LLMage usually come from one of four places: an incomplete build or 
 
 ```bash
 export MAVEN_OPTS=-Xmx9g
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
 ```
 
 ### The server starts but loads no cards, and games end and restart in a loop
@@ -28,7 +28,7 @@ mvn clean install -DskipTests
 **Fix.** Deploy with the script rather than by hand, then restart:
 
 ```bash
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
 (cd Mage.Server && mvn package assembly:single -DskipTests)
 scripts/deploy-release.sh
 ```
@@ -73,7 +73,7 @@ If the port belongs to something you need, change the server's `port` in its con
 **Fix.** Clean, rebuild, redeploy, and restart both JVMs:
 
 ```bash
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
 (cd Mage.Server && mvn package assembly:single -DskipTests)
 scripts/deploy-release.sh
 ```
@@ -165,7 +165,7 @@ If the proxy exits instead of starting, it is telling you the pin is missing. Re
 
 **Likely cause.** The configured thinking dialect (`effort` or `budget`) or the reasoning effort level is not supported by the endpoint.
 
-**Fix.** Set the dialect the provider documents, and use an effort level the model lists. The boot line `LLM thinking probe OK` confirms the accepted combination. Skipping the probe hides the problem until mid-game; use it only in automated tests.
+**Fix.** Set the dialect the provider documents, and use an effort level the model lists. The boot line `LLM dialect probe OK (<model>, apiDialect=…, thinkingDialect=…, effort=…)` confirms the accepted combination; `LLM startup thinking probe FAILED ...` remains the failure line. Skipping the probe hides the problem until mid-game; use it only in automated tests.
 
 ### The seat fails to start because no context window is known
 
@@ -179,13 +179,13 @@ If the proxy exits instead of starting, it is telling you the pin is missing. Re
 export LLM1_CONTEXT_WINDOW=128000
 ```
 
-### Answers come back empty and the bot stalls or crashes
+### Answers come back empty
 
-**Symptom.** The log reports an empty answer with a large amount of reasoning, or the seat fails after several attempts.
+**Symptom.** The log reports an empty answer with reasoning or token-usage diagnostics, followed by corrective retries and either recovery or an explicit terminal outcome.
 
-**Likely cause.** The model spent its whole output budget on thinking and never produced a decision. The player retries with a nudge and a lower effort level, and hard-caps reasoning tokens, but a model that loops at every level still fails.
+**Likely cause.** The model returned no answer channel content. On action-number prompts, a unique offered ID in non-truncated reasoning can be recovered; otherwise one corrective prompt restates the original decision and action list. Later attempts nudge the model, lower its effort, and finally disable thinking. The diagnostics report returned reasoning, billed reasoning tokens, or billed completion tokens when available.
 
-**Fix.** Lower `LLM1_EFFORT`, keep the reasoning cap enabled, and use a model that reliably returns a short answer for structured prompts. If the seat still loops, it fails with a distinct error instead of passing priority silently.
+**Fix.** Lower `LLM1_EFFORT`, keep the reasoning cap enabled, and use a model that reliably returns a short answer for structured prompts. If recovery remains exhausted, ordinary priority logs a pass and continues; callbacks without a legal pass can forfeit the seat.
 
 ### Every decision takes a long time
 

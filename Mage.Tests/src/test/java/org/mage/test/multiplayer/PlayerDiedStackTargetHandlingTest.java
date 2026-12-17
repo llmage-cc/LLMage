@@ -81,6 +81,7 @@ public class PlayerDiedStackTargetHandlingTest extends CardTestMultiPlayerBase {
         castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Silvercoat Lion", true);
         castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Silvercoat Lion", true);
         castSpell(1, PhaseStep.PRECOMBAT_MAIN, playerA, "Tendrils of Agony", playerD);
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         addTarget(playerA, playerD);
         addTarget(playerA, playerD);
 

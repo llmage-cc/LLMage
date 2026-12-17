@@ -17,6 +17,8 @@ import java.util.stream.Stream;
  * @author notgreat
  */
 public class ForEachPlayerTargetsAdjuster extends GenericTargetAdjuster {
+    private static final long serialVersionUID = 5674840792562067488L; // save-compat pin: 1.4.63V1 corpus
+
     private final boolean owner;
     private final boolean onlyOpponents; //Makes this a "For Each Opponent" adjuster
 
@@ -32,8 +34,8 @@ public class ForEachPlayerTargetsAdjuster extends GenericTargetAdjuster {
     }
 
     @Override
-    public void addDefaultTargets(Ability ability) {
-        super.addDefaultTargets(ability);
+    public void addDefaultTargets(Target firstTarget) {
+        super.addDefaultTargets(firstTarget);
         if (blueprintTarget instanceof TargetCard && !owner) {
             throw new IllegalArgumentException("EachOpponentPermanentTargetsAdjuster has TargetCard but checking for Controller instead of Owner - " + blueprintTarget);
         }

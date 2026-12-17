@@ -11,7 +11,7 @@ LLMage builds from source with Maven and npm. There is no prebuilt release archi
 | Tool | Minimum | Used for |
 |---|---|---|
 | JDK | 21 | Compiling and running the server and clients |
-| Maven | 3.8 | The Java reactor and the assembly |
+| Maven | 3.9 | The Java reactor and the assembly |
 | Node.js | 20.19+ (20.x) or 22.12+ | Building the React frontend |
 | npm | bundled with Node | Frontend dependencies |
 
@@ -25,27 +25,29 @@ export MAVEN_OPTS=-Xmx9g
 
 ## Modules
 
-The root reactor contains 43 Maven projects. The top-level modules are:
+The default reactor contains 42 Maven projects (43 with `-Pwebui`, which adds the opt-in `Mage.WebProxy`). The top-level modules are:
 
 | Module | Output | Contents |
 |---|---|---|
-| `Mage` | `mage-1.4.62.jar` | Rules engine, game state, player API |
-| `Mage.Common` | `mage-common-1.4.62.jar` | RPC interfaces, `SessionImpl`, shared views |
-| `Mage.Server` | `mage-server.jar` | Server, managers, RPC implementation |
-| `Mage.Sets` | `mage-sets-1.4.62.jar` | Card implementations |
-| `Mage.Client` | `mage-client.jar` | Swing desktop client |
-| `Mage.WebProxy` | `mage-web-proxy-1.4.62.jar` | Jetty proxy and frontend host |
+| `Mage` | `mage-1.4.63.jar` | Rules engine, game state, player API |
+| `Mage.Common` | `mage-common-1.4.63.jar` | RPC interfaces, `SessionImpl`, shared views |
+| `Mage.Server` | `mage-server-1.4.63.jar` | Server, managers, RPC implementation |
+| `Mage.Sets` | `mage-sets-1.4.63.jar` | Card implementations |
+| `Mage.Client` | `mage-client-1.4.63.jar` | Swing desktop client |
+| `Mage.WebProxy` | `mage-web-proxy-1.4.63.jar` | Jetty proxy and frontend host (legacy web UI; opt-in `-Pwebui`) |
 | `Mage.Server.Plugins` | per-plugin JARs | Player, game, tournament, deck plugins |
-| `Mage.Server.Console` | `mage-server-console.jar` | Console UI and `BotGameRunner` |
+| `Mage.Server.Console` | `mage-server-console-1.4.63.jar` | Console UI and `BotGameRunner` |
 | `Mage.Tests` | test classes | JUnit suites |
 | `Mage.Verify` | test classes | Card-data verification |
 | `Mage.Reports` | reports | Coverage aggregation |
 
 `Mage.Server.Plugins/Mage.Player.LLM` is the LLM player. Its artifact is `mage-player-llm.jar`; the server loads it as a plugin, not as a compile-time dependency.
 
+`Mage.WebProxy` is the legacy web UI and is opt-in: it is not in the default reactor. Add `-Pwebui` to the Maven command (or run the module directly) to build it.
+
 ## Build profiles
 
-Only `Mage.WebProxy` has build profiles. They select which implementation of the `LLmageRoutes` seam is compiled and what the JAR manifest says.
+`Mage.WebProxy` carries the flavor profiles: `-Pllmage` and `-Pstock` select which implementation of the `LLmageRoutes` seam is compiled and what the JAR manifest says. The root `webui` profile (`-Pwebui`) is separate: it adds the opt-in proxy module to the reactor.
 
 | Profile | Selection | Result |
 |---|---|---|
@@ -53,7 +55,7 @@ Only `Mage.WebProxy` has build profiles. They select which implementation of the
 | `-Pstock` | `src/stock/java` | Relay class absent; manifest `LLMage-Build: false` |
 | none | `src/minimal/java` | Relay stub returns null; no manifest marker; development/test only |
 
-The default (no profile) build is the minimal flavor. It is safe to run against a normal server, but it has no browser-key relay. Activate a flavor explicitly. Do not add property-based activation: an absent property would silently select the wrong flavor.
+The default (no flavor profile) proxy build is the minimal flavor. It is safe to run against a normal server, but it has no browser-key relay. Activate a flavor explicitly. Do not add property-based activation: an absent property would silently select the wrong flavor.
 
 The frontend has a matching switch. `VITE_LLMAGE=false` makes `__LLMAGE__` false at compile time, so the LLM UI branches are removed from the bundle. `Mage.WebProxy/scripts/build-stock.sh` builds the stock pair (bundle plus JAR) and verifies that no LLM strings or relay references remain.
 
@@ -63,10 +65,10 @@ From the repository root:
 
 ```bash
 export MAVEN_OPTS=-Xmx9g
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
 ```
 
-This compiles every module, runs the protobuf generation, and installs the artifacts into the local Maven repository. A clean full build is the reliable starting point after a branch switch or a dependency change.
+This compiles every default module, runs the protobuf generation, and installs the artifacts into the local Maven repository. It does not build the opt-in `Mage.WebProxy` module; add `-Pwebui` if you want it. A clean full build is the reliable starting point after a branch switch or a dependency change.
 
 For a quicker iteration on one module, include its dependencies:
 
@@ -79,11 +81,13 @@ mvn -pl Mage.Server -am install -DskipTests
 Build the LLMage flavor of the proxy and its frontend:
 
 ```bash
-mvn -pl Mage.WebProxy -am install -DskipTests -Pllmage
+mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage
 cd Mage.WebProxy/web/frontend/react
 npm ci
 npm run build
 ```
+
+`-Pwebui` adds the opt-in proxy module to the reactor; `-Pllmage` selects the required LLMage flavor.
 
 The npm build writes `index.html` and `assets/` into `Mage.WebProxy/web/frontend/`. Those are build outputs, not tracked files. The proxy serves whichever bundle is present, so an old bundle survives a Java rebuild unless the frontend is rebuilt too.
 
@@ -112,18 +116,18 @@ scripts/bootstrap-plugins.sh
 `deploy-release.sh` reads `Mage.Server/target/mage-server.zip` as a file list, then copies each JAR from its module's `target/` or from the local Maven repository. It verifies that every copied JAR opens and compares checksums with the build output. It also enforces two layout rules:
 
 - Player, game, tournament, and deck plugins go to `Mage.Server/release/lib/` so `bootstrap-plugins.sh` can link them into the repository-root `plugins/` directory.
-- The LLM player and the web proxy go to `Mage.Server/release/plugins/`. The proxy must never be copied to `release/lib/`, because both the server and proxy JARs carry a root `log4j.properties`; a proxy JAR earlier on the classpath makes the server use the proxy's logging configuration and stop writing its log file.
+- Player plugin JARs (the LLM player, and the human player plugin when built) go to `Mage.Server/release/plugins/`; the opt-in legacy web proxy joins them there only when `XMAGE_WEBUI=1`. The proxy must never be copied to `release/lib/`, because both the server and proxy JARs carry a root `log4j.properties`; a proxy JAR earlier on the classpath makes the server use the proxy's logging configuration and stop writing its log file.
 
 `bootstrap-plugins.sh` creates or refreshes the `plugins/` symlinks and fails if any link dangles. Run it after every deploy, and before starting the server after a plugin rename.
 
-Build the proxy with `-Pllmage` before deploying. The deploy guard requires `LLMage-Build: true` in the proxy manifest and refuses a minimal or stock JAR.
+When the legacy proxy is staged (`XMAGE_WEBUI=1`), it must be built with `-Pwebui` and `-Pllmage`; the deploy guard requires `LLMage-Build: true` in the proxy manifest and refuses a minimal or stock JAR.
 
 ## Release layout
 
 | Path | Contents |
 |---|---|
 | `Mage.Server/release/lib/` | Engine, server, sets, and plugin JARs |
-| `Mage.Server/release/plugins/` | LLM player and web proxy JARs |
+| `Mage.Server/release/plugins/` | Player plugin JARs (LLM player, and the human player plugin when built), plus the opt-in web proxy JAR when staged with `XMAGE_WEBUI=1` |
 | `Mage.Server/release/config/` | `config.xml`, `log4j.properties`, security policy |
 | `Mage.Server/release/startServer.sh` | Upstream-style server launcher |
 | `Mage.Client/release/lib/` | Desktop client JARs |
@@ -144,7 +148,7 @@ A single module:
 
 ```bash
 mvn test -pl Mage.Tests
-mvn test -pl Mage.WebProxy
+mvn -Pwebui test -pl Mage.WebProxy
 ```
 
 The LLM integration tests need either a configured endpoint or a local Ollama; without one they are skipped. See [Testing](testing.md) for the suite layout, properties, and end-to-end harnesses.
@@ -159,7 +163,7 @@ The LLM integration tests need either a configured endpoint or a local Ollama; w
 The flavor trap deserves its own warning. If a `-Pstock` build follows a `-Pllmage` build without `clean`, `target/classes` can contain the stock `LLmageRoutes` stub while the JAR manifest still says `LLMage-Build: true`. The proxy then starts, reports `llmage:true` at `/config`, and never registers `/llm-relay`. Always run `mvn clean` before a deploy build after a flavor switch, and check the class if the relay returns 404:
 
 ```bash
-unzip -p Mage.WebProxy/target/mage-web-proxy-1.4.62.jar \
+unzip -p Mage.WebProxy/target/mage-web-proxy-1.4.63.jar \
   mage/webproxy/LLmageRoutes.class | strings | grep -q LLmRelayRoute
 ```
 
@@ -186,7 +190,7 @@ For the desktop client, the main class is `mage.client.MageFrame`; for the serve
 | `NoSuchMethodError` or odd class-loading errors | Stale `target/` classes | `mvn clean` and rebuild |
 | `/llm-relay` returns 404 | Minimal or stock proxy, or stale seam class | Build `-Pllmage` after `mvn clean`; check the manifest |
 | Proxy starts but the page is blank | Frontend not built or stale | `npm ci && npm run build` in the React directory |
-| `mvn -pl Mage.WebProxy` cannot resolve `mage-common` | Dependencies not installed | Add `-am`, or run the full install first |
+| `mvn -Pwebui -pl Mage.WebProxy` cannot resolve `mage-common` | Dependencies not installed | Add `-am`, or run the full install first |
 | Client refuses to connect with a version message | Client and server are different releases | Build both from the same tree and version |
 | Server writes no log file | Proxy JAR in `release/lib/` shadowing `log4j.properties` | Move it to `release/plugins/`, redeploy |
 | Frontend build fails on TypeScript strictness | `exactOptionalPropertyTypes` violations | Fix the types; do not disable the flag |

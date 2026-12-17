@@ -29,7 +29,7 @@ JAVA_OPENS=(
 # Resolve the versioned proxy JAR name (changes with pom version).
 PROXY_JAR=$(ls Mage.WebProxy/target/mage-web-proxy-*.jar 2>/dev/null | head -1)
 if [ -z "$PROXY_JAR" ]; then
-    echo "ERROR: mage-web-proxy JAR not found. Run: mvn -pl Mage.WebProxy install -DskipTests" >&2
+    echo "ERROR: mage-web-proxy JAR not found. The legacy web UI is opt-in; build it with: mvn -Pwebui -Pllmage -pl Mage.WebProxy -am install -DskipTests" >&2
     exit 1
 fi
 

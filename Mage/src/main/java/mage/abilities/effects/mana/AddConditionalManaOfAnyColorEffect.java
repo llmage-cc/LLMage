@@ -19,6 +19,7 @@ import java.util.List;
  * @author noxx
  */
 public class AddConditionalManaOfAnyColorEffect extends ManaEffect {
+    private static final long serialVersionUID = 4868892199761457858L; // save-compat pin: 1.4.63V1 corpus
 
     private static final Logger logger = Logger.getLogger(AddConditionalManaOfAnyColorEffect.class);
 
@@ -48,6 +49,7 @@ public class AddConditionalManaOfAnyColorEffect extends ManaEffect {
                 + (oneChoice || (amount instanceof StaticValue && (amount.toString()).equals("1"))
                 ? "of any" + (amount instanceof StaticValue && (amount.toString()).equals("1") ? "" : " one") + " color"
                 : "in any combination of colors")
+                + (amount instanceof StaticValue || amount.getMessage().isEmpty() ? "" : ", where X is " + amount.getMessage())
                 + ". " + manaBuilder.getRule();
     }
 

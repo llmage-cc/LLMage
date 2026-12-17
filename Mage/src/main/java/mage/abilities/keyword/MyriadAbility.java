@@ -21,6 +21,7 @@ import mage.target.targetpointer.FixedTargets;
 import org.apache.log4j.Logger;
 
 public class MyriadAbility extends AttacksTriggeredAbility {
+    private static final long serialVersionUID = 7898132658524694945L; // save-compat pin: pre-1.4.63 corpus
 
     public MyriadAbility() {
         this(true);
@@ -79,8 +80,9 @@ class MyriadEffect extends OneShotEffect {
                 if (!playerId.equals(defendingPlayerId) && controller.hasOpponent(playerId, game)) {
                     Player opponent = game.getPlayer(playerId);
                     if (opponent != null && controller.chooseUse(Outcome.PutCreatureInPlay,
-                            "Put a copy of " + sourceObject.getIdName() + " onto battlefield attacking " + opponent.getName() + '?', source, game)) {
-                        CreateTokenCopyTargetEffect effect = new CreateTokenCopyTargetEffect(controller.getId(), null, false, 1, true, true, playerId);
+                            "Put a copy of " + sourceObject.getLogName() + " onto battlefield attacking " + opponent.getName() + '?', source, game)) {
+                        CreateTokenCopyTargetEffect effect = new CreateTokenCopyTargetEffect(controller.getId(), null, false, 1, true, true,
+                                game.getCombat().getPossibleDefenders(null, playerId, game)); // that player or a planeswalker they control
                         effect.setTargetPointer(new FixedTarget(sourceObject, game));
                         effect.apply(game, source);
                         tokens.addAll(effect.getAddedPermanents());

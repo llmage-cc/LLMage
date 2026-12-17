@@ -52,7 +52,7 @@ These are not wire-compatibility pins in the same sense, but they follow the sam
 
 ## Version checks
 
-The product version is `1.4.62-V1`. `MageVersion.compareTo` compares major, minor, and release numerically, then compares the release-info string when strict mode is on. Strict mode is on, so `1.4.62-V1` and `1.4.62-V2` are different versions.
+The product version is `1.4.63-V2`. `MageVersion.compareTo` compares major, minor, and release numerically, then compares the release-info string when strict mode is on. Strict mode is on, so `1.4.63-V1` and `1.4.63-V2` are different versions.
 
 Both ends enforce equality:
 
@@ -88,7 +88,7 @@ The `connected` WebSocket message carries the probe result:
     "p1": false,
     "replayScrubber": true,
     "replaySidecar": true,
-    "serverVersion": "1.4.62-V1",
+    "serverVersion": "1.4.63-V2",
     "playerTypes": ["HUMAN", "COMPUTER_MAD", "COMPUTER_LLM"]
   }
 }
@@ -151,7 +151,7 @@ When a field must be added to `Seat`, `MatchOptions`, `MatchView`, or `GameView`
 1. Measure the upstream class's computed UID with `ObjectStreamClass` against the upstream JAR for the release you target. Do not copy a value from a blog or a previous fork.
 2. Decide whether the fork keeps the old pin or adopts the upstream value. Keeping the old pin preserves compatibility with the release the pin was measured from; adopting a new value requires every peer to upgrade.
 3. Update the class and the pin in the same commit. Add the field in a way that a stock peer can ignore: a serializable type, no constructor requirement, and a safe default.
-4. Run `mvn test -pl Mage.WebProxy -Dtest=WireCompatSuidTest`.
+4. Run `mvn -Pwebui test -pl Mage.WebProxy -Dtest=WireCompatSuidTest`.
 5. Run the capability-gating scripts against both server kinds.
 6. Repeat for `LLMPlayer` and the replay config classes if the change reaches saved games, and run the UID gates.
 

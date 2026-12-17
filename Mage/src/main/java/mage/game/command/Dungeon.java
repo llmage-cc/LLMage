@@ -38,6 +38,7 @@ import java.util.*;
  * @author TheElk801
  */
 public class Dungeon extends CommandObjectImpl {
+    private static final long serialVersionUID = 5352903678307096038L; // save-compat pin: 1.4.63V1 corpus
 
     private static final Set<String> dungeonNames = new HashSet<>();
 
@@ -60,6 +61,7 @@ public class Dungeon extends CommandObjectImpl {
 
     public Dungeon(String name) {
         super(name);
+        this.frameStyle = FrameStyle.M15_NORMAL;
     }
 
     protected Dungeon(final Dungeon dungeon) {

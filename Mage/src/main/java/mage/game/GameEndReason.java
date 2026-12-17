@@ -29,6 +29,17 @@ public final class GameEndReason {
      */
     public static final String LLM_FORMAT_FORFEIT = "llm_format_forfeit";
 
+    /**
+     * The seat's client-key browser connection was not restored within the web
+     * proxy's grace period: no answer to the in-flight prompt ever arrived, so
+     * the seat forfeited without its provider/model ever running (LLMPlayer's
+     * client-key bridge timeout or a missing browser session). This is NOT a
+     * model failure — a results table must be able to separate a dead
+     * connection from {@link #LLM_FAILURE}, and the game must not read as an
+     * ordinary played-out win.
+     */
+    public static final String SEAT_DISCONNECTED = "seat_disconnected";
+
     /** A player conceded: the concede button, quit, timeout, idle or a forced concede. */
     public static final String CONCEDE = "concede";
 

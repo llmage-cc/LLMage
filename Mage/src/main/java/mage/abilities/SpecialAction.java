@@ -1,5 +1,6 @@
 package mage.abilities;
 
+import mage.abilities.costs.mana.ActivationManaAbilityStep;
 import mage.abilities.costs.mana.AlternateManaPaymentAbility;
 import mage.abilities.costs.mana.ManaCost;
 import mage.abilities.mana.ManaOptions;
@@ -15,6 +16,7 @@ import java.util.UUID;
  * @author BetaSteward_at_googlemail.com, JayDi85
  */
 public abstract class SpecialAction extends ActivatedAbilityImpl {
+    private static final long serialVersionUID = -116878344351769843L; // save-compat pin: 1.4.63V1 corpus (measured on the prod corpus; outside the manifest's subtype roots)
 
     private final AlternateManaPaymentAbility manaAbility; // mana actions generates on every pay cycle, no need to copy it
 
@@ -39,6 +41,13 @@ public abstract class SpecialAction extends ActivatedAbilityImpl {
 
     public boolean isManaAction() {
         return manaAbility != null;
+    }
+
+    /**
+     * Whether mana abilities can no longer be activated for the spell after this action is used (convoke, delve, improvise).
+     */
+    public boolean endsManaAbilities() {
+        return manaAbility != null && manaAbility.useOnActivationManaAbilityStep() == ActivationManaAbilityStep.AFTER;
     }
 
     public ManaOptions getManaOptions(Ability source, Game game, ManaCost unpaid) {

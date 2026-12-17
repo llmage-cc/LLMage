@@ -35,7 +35,7 @@ The web proxy speaks plain HTTP. TLS belongs in front of it, at a reverse proxy 
 |---|---|---|
 | Java JDK | 21 | Server, proxy, and desktop client. |
 | Maven | 3.9 or newer | One-time build from source. |
-| Node.js and npm | current LTS | Building the web frontend. |
+| Node.js and npm | 20.19+ (20.x) or 22.12+ | Building the web frontend. |
 | `zstd` | any recent | Replay compression and the source backup script. |
 | A reverse proxy | nginx, Caddy, or similar | TLS and the public hostname. |
 
@@ -46,16 +46,20 @@ the difference is compiled in rather than switched at runtime.
 
 | Flavour | How to build | Contents | Use it for |
 |---|---|---|---|
-| LLMage | `mvn -Pllmage` plus `npm run build` | LLM seat plumbing, the browser-key relay route, replay scrubber, sidecar metadata. | An LLMage server. This is the flavour the deploy script requires. |
-| Minimal | plain `mvn install` | Same server-side code, no relay route. | Unit-test builds and proxy work that does not touch LLM features. |
-| Stock | `-Pstock` plus `VITE_LLMAGE=false npm run build` | No LLM code in the JAR or the bundle; neutral branding. | Connecting to official XMage servers. |
+| LLMage | `mvn -Pwebui -Pllmage` plus `npm run build` | LLM seat plumbing, the browser-key relay route, replay scrubber, sidecar metadata. | An LLMage server, when the opt-in legacy web proxy is built. This is the flavour the deploy script requires. |
+| Minimal | `-Pwebui` with no flavor profile (`mvn -Pwebui install`) | Same server-side code, no relay route. | Unit-test builds and proxy work that does not touch LLM features. |
+| Stock | `-Pwebui -Pstock` plus `VITE_LLMAGE=false npm run build` | No LLM code in the JAR or the bundle; neutral branding. | Connecting to official XMage servers. |
 
+`Mage.WebProxy` is opt-in: it is not in the default Maven reactor, so build it with `-Pwebui`
+(and stage its jar with `XMAGE_WEBUI=1 scripts/deploy-release.sh`).
 `Mage.WebProxy/scripts/build-stock.sh` builds the stock pair and verifies that no LLM strings or
-relay classes survived into the artifacts. A plain `mvn install` produces the minimal flavour,
-which is safe to run but has no browser-key relay.
+relay classes survived into the artifacts. A `-Pwebui` build with no flavor profile produces the
+minimal flavour, which is safe to run but has no browser-key relay.
 
-`deploy-release.sh` checks the deployed proxy JAR's manifest for the LLMage marker and stops if it
-finds the stock value or no value at all. A minimal or stock proxy cannot be deployed by accident.
+When the proxy is staged (`XMAGE_WEBUI=1`), `deploy-release.sh` checks the deployed proxy JAR's
+manifest for the LLMage marker and stops if it finds the stock value or no value at all. A minimal
+or stock proxy cannot be deployed by accident. Without `XMAGE_WEBUI=1` the script does not stage
+the proxy and removes any previously staged proxy JAR from `release/plugins/`.
 
 ## Build and stage the release
 
@@ -63,14 +67,16 @@ The full reactor does not fit Maven's default heap. Set it for the build shell:
 
 ```bash
 export MAVEN_OPTS=-Xmx9g
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
 ```
 
 Then produce the server assembly and stage the runtime tree:
 
 ```bash
 (cd Mage.Server && mvn package assembly:single -DskipTests)
-scripts/deploy-release.sh
+scripts/deploy-release.sh              # server without the optional legacy proxy
+# after building the proxy below, stage its jar too:
+XMAGE_WEBUI=1 scripts/deploy-release.sh
 ```
 
 `deploy-release.sh` reads `Mage.Server/target/mage-server.zip` for the list of JARs the runtime
@@ -80,22 +86,143 @@ deployed project JARs against their build outputs by checksum. Do not populate
 `Mage.Server/release/lib/` by unzipping the assembly yourself: the assembled `lib/` entries are not
 reliable, and a half-copied set loads zero cards.
 
-Build the web client in two steps:
+Build the web client in two steps. `Mage.WebProxy` is opt-in and not in the default reactor, so
+add `-Pwebui`; stage its jar with `XMAGE_WEBUI=1 scripts/deploy-release.sh`:
 
 ```bash
-mvn -pl Mage.WebProxy install -DskipTests -Pllmage
+mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage
 (cd Mage.WebProxy/web/frontend/react && npm ci && npm run build)
 ```
 
 The npm build writes `index.html` and `assets/` under `Mage.WebProxy/web/frontend/`. Both are build
 outputs; never edit them.
 
+## Upgrading an existing H2 database
+
+The server and WebProxy bundle H2 **2.5.252**. Releases before 2026-11-29 bundled 1.4.197,
+which carries CVE-2021-42392 (H2 Console RCE) and CVE-2022-23221 (JNDI class loading).
+H2 2.x cannot open 1.4.x MVStore files, so persistent data needs a one-time conversion before
+the new release starts. The script migrates one supplied persistent database; it does not install,
+swap, or delete that database and does not create your retained backup.
+
+### 1. Stop, retain a backup, and make a distinct rehearsal copy
+
+Stop every server/process using the data and keep the live data offline throughout migration and
+rehearsal. The following container-layout example keeps the original backup and uses a separate
+copied-data path; require the rehearsal and backup destinations to be absent rather than reusing old data:
+
+```bash
+set -euo pipefail
+LIVE=/srv/xmage
+REHEARSAL=/srv/xmage-h2-rehearsal
+BACKUP=/srv/xmage-backups/db-pre-h2-2x
+test ! -e "$REHEARSAL" && test ! -e "$BACKUP"
+install -d -m 700 "$REHEARSAL" "$(dirname "$BACKUP")"
+cp -a "$LIVE/db" "$BACKUP"          # retained backup; never migrated in place
+cp -a "$LIVE/db" "$REHEARSAL/db"    # only this copy is migrated and booted
+```
+
+### 2. Migrate accounts and feedback in the copy
+
+`authorized_user.h2` is required; migrate `feedback.h2` when its `.mv.db` file is present. Both are
+persistent. Use XMage's default empty database password—no password is accepted on the command line.
+The wrapper exports only a restrictive mode-600 working copy, validates the old 1.4.x and new
+>=2.1.210 engines (defaulting to pinned 2.5.252), compares schema metadata and every table's row
+count without printing rows, and rechecks the supplied copy's source hash:
+
+```bash
+scripts/migrate-h2-db.sh \
+    --db /srv/xmage-h2-rehearsal/db/authorized_user.h2 \
+    --out /srv/xmage-h2-rehearsal/db/authorized_user.h2.v2
+if [ -f /srv/xmage-h2-rehearsal/db/feedback.h2.mv.db ]; then
+    scripts/migrate-h2-db.sh \
+        --db /srv/xmage-h2-rehearsal/db/feedback.h2 \
+        --out /srv/xmage-h2-rehearsal/db/feedback.h2.v2
+fi
+```
+
+Cards are different: `cards.h2` is derived from compiled set classes. Do not migrate or copy an old
+cards file into the 2.x runtime. Remove only the derived files **in the rehearsal copy**, then let
+the real server repository rebuild them on its first rehearsal boot:
+
+```bash
+rm -f /srv/xmage-h2-rehearsal/db/cards.h2.mv.db \
+      /srv/xmage-h2-rehearsal/db/cards.h2.trace.db
+```
+
+Install each verified migration output under its expected basename **inside the rehearsal copy**.
+Keep another pre-H2-2x copy there and restore owner/group/mode before boot. The runtime container
+uses uid/gid **10001:10001** (use `podman unshare` for rootless ownership changes when needed):
+
+```bash
+set -euo pipefail
+cd /srv/xmage-h2-rehearsal/db
+for name in authorized_user feedback; do
+    [ "$name" = authorized_user ] || [ -f "$name.h2.v2.mv.db" ] || continue
+    mv -- "$name.h2.mv.db" "$name.h2.pre-h2-2x.mv.db"
+    mv -- "$name.h2.v2.mv.db" "$name.h2.mv.db"
+    chown 10001:10001 "$name.h2.mv.db"
+    chmod --reference="$name.h2.pre-h2-2x.mv.db" "$name.h2.mv.db"
+done
+stat -c '%u:%g %a %n' authorized_user.h2.mv.db
+```
+
+For a non-container host installation, restore the original service account instead of 10001:10001.
+Never install a root-owned output that the runtime identity cannot read and write.
+
+### 3. Rehearse the actual application before live cutover
+
+Start the new release against **only** `/srv/xmage-h2-rehearsal`, with authentication enabled for
+this leg. Require all of the following before touching the live data:
+
+- successful server boot, account and feedback repository initialization, and derived-card rebuild;
+- a **real migrated-account login** (and rejection of a wrong password), not merely a table count;
+- creation and completion of a game, creation of a new save, and successful save/reload or replay;
+- no H2 format, DAO, permission, or save errors in the rehearsal logs.
+
+Stop that isolated rehearsal after verification. If any step fails, leave live data untouched and
+diagnose the copy; neither a successful export nor matching counts alone is application clearance.
+
+### 4. Retained-backup atomic live cutover
+
+With every live database process still stopped, copy each rehearsed output to a new temporary name
+in the **same live `db/` directory**, compare it byte-for-byte, restore ownership/mode, and rename it
+over the expected basename. The final `mv` is atomic because source and destination share a
+filesystem. The separate `$BACKUP` remains retained throughout:
+
+```bash
+set -euo pipefail
+for name in authorized_user feedback; do
+    [ "$name" = authorized_user ] || [ -f "$REHEARSAL/db/$name.h2.mv.db" ] || continue
+    cp -- "$REHEARSAL/db/$name.h2.mv.db" "$LIVE/db/$name.h2.next.mv.db"
+    cmp -- "$REHEARSAL/db/$name.h2.mv.db" "$LIVE/db/$name.h2.next.mv.db"
+    chown 10001:10001 "$LIVE/db/$name.h2.next.mv.db"  # container runtime
+    chmod --reference="$BACKUP/$name.h2.mv.db" "$LIVE/db/$name.h2.next.mv.db"
+    mv -f -- "$LIVE/db/$name.h2.next.mv.db" "$LIVE/db/$name.h2.mv.db"
+done
+rm -f "$LIVE/db/cards.h2.mv.db" "$LIVE/db/cards.h2.trace.db"  # derived; rebuild after cutover
+stat -c '%u:%g %a %n' "$LIVE/db/authorized_user.h2.mv.db"
+```
+
+For host installations use the original service owner instead of the explicit container ID. Only
+now start the live release and repeat login, boot/log, game, and save/reload verification.
+
+### 5. Remove every stale engine
+
+Both `Mage.Server/release/lib/*` and `release/plugins/*` are on the server classpath.
+`deploy-release.sh` purges H2 1.4.x from both, rejects every non-pinned H2 artifact in either
+location, and requires the sole engine to be `release/lib/h2-2.5.252.jar`. Do not bypass that guard.
+
+An observed failed open of one synthetic 1.4.x fixture is not a universal no-corruption guarantee.
+Never test the boundary by opening the original database with either engine; use the copied-data
+procedure above and verify source hashes.
+
 ## Release layout
 
 | Path | Contents |
 |---|---|
 | `Mage.Server/release/lib/` | Server JARs and third-party dependencies. The server classpath. |
-| `Mage.Server/release/plugins/` | The LLM player plugin and the web proxy JAR. |
+| `Mage.Server/release/plugins/` | Player plugin JARs (LLM player, and the human player plugin when built), plus the opt-in web proxy JAR when staged with `XMAGE_WEBUI=1`. |
 | `Mage.Server/release/config/` | Packaged `config.xml`, sample `log4j.properties`, security policy. |
 | `Mage.Server/release/startServer.sh` | Minimal upstream-style launcher. Prefer `scripts/start-server.sh`. |
 | `Mage.WebProxy/target/` | Proxy JAR and its dependency directory. |
@@ -140,8 +267,7 @@ most sourced from an environment variable you can override.
 | Default effort | `high` for the primary seat | `low`, overridable with `XMAGE_LLM_EFFORT` |
 | Use it for | A local Ollama or any endpoint you configure by hand | A hosted provider where both seats share one key |
 
-`start-server-charm.sh` refuses to start when `XMAGE_KEY_FILE` is set but unreadable, or unset with none of the fallback paths readable, and refuses
-an empty key file. It has no fallback key path inside the repository, by design.
+`start-server-charm.sh` refuses to start whenever `XMAGE_KEY_FILE` is unset or not readable, then refuses an empty key file. It has no fallback key path at all, by design.
 
 ## Start the web proxy
 

@@ -21,6 +21,7 @@ import java.util.UUID;
  * @author Susucr
  */
 public class GainRetraceYourGraveyardEffect extends ContinuousEffectImpl {
+    private static final long serialVersionUID = -1889496750042209856L; // save-compat pin: pre-1.4.63 corpus
 
     private final FilterCard filter;
 
@@ -50,6 +51,7 @@ public class GainRetraceYourGraveyardEffect extends ContinuousEffectImpl {
             if (card == null) {
                 continue;
             }
+            // TODO: refactor GainRetraceYourGraveyardEffect, NinjaTeen and TannukSteadfastSecond to use shared effect and logic
             for (Card faceCard : CardUtil.getCastableComponents(card, filter, source, controller, game, null, false)) {
                 Ability ability = new RetraceAbility(faceCard);
                 ability.setSourceId(cardId);

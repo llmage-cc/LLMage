@@ -24,6 +24,7 @@ import mage.game.match.MatchPlayer;
 import mage.game.permanent.Permanent;
 import mage.game.turn.Phase;
 import mage.interfaces.Action;
+import mage.interfaces.LLMSeatDisconnectedException;
 import mage.players.Player;
 import mage.server.Main;
 import mage.server.User;
@@ -57,7 +58,8 @@ public class GameController implements GameCallback {
     private static final int GAME_TIMEOUTS_CANCEL_PLAYER_GAME_JOINING_AFTER_INACTIVE_SECS = 2 * 60; // leave player from game if it don't join and inactive on server
 
     // use fake id for shared logic between player and watcher sessions
-    private static final UUID WATCHER_SESSION_FAKE_PLAYER_ID = UUID.nameUUIDFromBytes("fakeWatcher".getBytes(StandardCharsets.UTF_8));
+    // (package-private: the watcher-seed regression test inspects this entry)
+    static final UUID WATCHER_SESSION_FAKE_PLAYER_ID = UUID.nameUUIDFromBytes("fakeWatcher".getBytes(StandardCharsets.UTF_8));
 
     private final ExecutorService gameExecutor;
     private static final Logger logger = Logger.getLogger(GameController.class);
@@ -424,7 +426,7 @@ public class GameController implements GameCallback {
             this.defaultGameViews.clear();
             this.defaultGameViews.put(
                 WATCHER_SESSION_FAKE_PLAYER_ID, 
-                GameSessionWatcher.generateDefaultGameViewForWatcher(game)
+                GameSessionWatcher.generateDefaultGameViewForWatcher(game, resolveLlmChatPublic())
             );
             for (GameSessionPlayer gameSessionPlayer : getGameSessions()) {
                 this.defaultGameViews.put(
@@ -937,8 +939,33 @@ public class GameController implements GameCallback {
         }
     }
 
+    /**
+     * Appends the recorded {@link GameEndReason} to the game log at real game
+     * end. Without it the transcript carries only
+     * "&lt;name&gt; has won/lost the game", so a reader cannot tell a played-out
+     * result from a concede, a provider failure or a technical error.
+     * <p>
+     * Routed through DataCollectorServices (the LLMGameLogCollector →
+     * GameState.addGameLog path): the log is still live here, and the second
+     * saveGame() of the game (TableController.endGameAndStartNextGame) persists
+     * this line for the replay viewer. A null/blank recorded reason is the
+     * absence default, {@link GameEndReason#UNKNOWN}.
+     * <p>
+     * Public static so the game-end regression test can drive it without a
+     * controller (same pattern as LLMPlayer.copyLogWithRetry).
+     */
+    public static void appendGameEndReasonToLog(Game game, String winnerDescription) {
+        String reason = game.getState().getEndReason();
+        if (reason == null || reason.trim().isEmpty()) {
+            reason = GameEndReason.UNKNOWN;
+        }
+        DataCollectorServices.getInstance().onGameLog(game,
+                "Game ended: " + winnerDescription + " — reason: " + reason);
+    }
+
     public void endGame(final String message) throws MageException {
         // real game end, all data ready here
+        appendGameEndReasonToLog(game, message);
         DataCollectorServices.getInstance().onGameEndResult(game);
 
         // send end game message/dialog
@@ -1001,12 +1028,51 @@ public class GameController implements GameCallback {
 
     private synchronized void updateGame() {
         updatePriorityTimers();
+        refreshWatcherDefaultGameView();
         for (final GameSessionPlayer gameSession : getGameSessions()) {
             gameSession.update();
         }
         for (final GameSessionWatcher gameWatcher : getGameSessionWatchers()) {
             gameWatcher.update();
         }
+    }
+
+    /**
+     * Keep the shared watcher seed current.
+     * <p>
+     * {@link #watch(UUID)} seeds a new watcher from {@code defaultGameViews[WATCHER_SESSION_FAKE_PLAYER_ID]},
+     * which was filled once in {@link #startGame()} — a turn-0 view with an empty battlefield. A mid-game
+     * spectator therefore got a stale {@code GAME_INIT} and painted nothing until the next update. Refresh
+     * the seed here, before the watcher fan-out, so a later {@code watch()} starts from the state the last
+     * update delivered.
+     * <p>
+     * This runs on the game thread only: both session classes fall back to their cached {@code lastGameView}
+     * off the game thread, and building a GameView concurrently with the game thread is exactly what the
+     * cache guard prevents (the streaming poller calls {@code updateGame()} from a timeout thread).
+     * The refresh is skipped when {@link GameView#ENABLE_GAME_VIEW_CACHE} is off, because then nothing is
+     * cached and {@code watch()} builds its own view.
+     * <p>
+     * Costs one extra full GameView per update even when nobody is watching. That is the price of a
+     * correct seed: a watcher can join at any moment and {@code watch()} cannot build a view itself
+     * (it runs off the game thread).
+     */
+    private void refreshWatcherDefaultGameView() {
+        refreshWatcherDefaultGameView(this.defaultGameViews, this.game, resolveLlmChatPublic());
+    }
+
+    /**
+     * Package-private for the watcher-seed regression test; production call site is {@link #updateGame()}.
+     *
+     * @return true if the seed was refreshed, false when skipped (off the game thread or cache disabled)
+     */
+    static boolean refreshWatcherDefaultGameView(ConcurrentMap<UUID, GameView> defaultGameViews, Game game,
+                                                 boolean llmChatPublic) {
+        if (!GameView.ENABLE_GAME_VIEW_CACHE || !ThreadUtils.isRunGameThread()) {
+            return false;
+        }
+        defaultGameViews.put(WATCHER_SESSION_FAKE_PLAYER_ID,
+                GameSessionWatcher.generateDefaultGameViewForWatcher(game, llmChatPublic));
+        return true;
     }
 
     private synchronized void endGameInfo() {
@@ -1195,13 +1261,100 @@ public class GameController implements GameCallback {
             error("Game stopped due server error and can't be continued", error, game);
 
             // finish game with a technical winner (never a draw) and all active dialogs
-            game.endWithTechnicalWinner("game thread error: " + error);
+            // When the failure names the seat whose browser
+            // connection is gone, that seat is left out of the technical choice —
+            // the opponent wins a two-seat game, and with more seats the best of
+            // the remaining ones. The seat that lost its connection never wins.
+            game.endWithTechnicalWinner("game thread error: " + error, disconnectedSeatOf(error));
+
+            // A game stopped because a client-key LLM
+            // seat's browser connection was never restored (the bridge timed out, or
+            // there was no browser session at all) is a SEAT DISCONNECT, not a
+            // server/game error — and not a model failure either. endWithTechnicalWinner
+            // has already awarded the technical result (winner semantics unchanged);
+            // the reason recorded here replaces its technical_error for a game that
+            // ended because a seat's connection was lost, before endGame sends the view.
+            if (isClientKeySeatConnectionLoss(error)) {
+                game.getState().setEndReason(GameEndReason.SEAT_DISCONNECTED);
+            }
 
             // send end game dialog and clean, same flow as a normal game end (match stats, next game or table close)
             endGame(game.getWinner());
         } catch (Throwable e) {
             logger.fatal("Can't close a game after an error: " + game.getId(), e);
         }
+    }
+
+    /**
+     * True when the throwable that stopped a game on the critical-error path is
+     * a client-key LLM transport failure — the seat's browser connection was not
+     * restored within the proxy's grace period, so the in-flight prompt never
+     * got an answer.
+     * <p>
+     * The dead-connection shapes are the ones {@code LLMClient.sendViaBridge}
+     * produces: a {@link java.util.concurrent.TimeoutException} in the cause
+     * chain (the browser bridge's wait; this engine has no other producer of
+     * that JDK exception on a game thread) or the
+     * {@code "No browser session for LLM seat"} failure raised by
+     * {@code LLMBridgeRegistry.request} when the transport cannot deliver.
+     * A provider failure (HTTP status, empty answer) is neither and keeps
+     * {@link GameEndReason#TECHNICAL_ERROR} / {@link GameEndReason#LLM_FAILURE},
+     * whichever path recorded it.
+     * <p>
+     * Public static for the regression test, same pattern as
+     * {@link #appendGameEndReasonToLog(Game, String)}.
+     */
+    public static boolean isClientKeySeatConnectionLoss(Throwable error) {
+        if (findSeatDisconnect(error) != null) {
+            return true;
+        }
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            if (cur instanceof java.util.concurrent.TimeoutException) {
+                return true;
+            }
+            String message = cur.getMessage();
+            if (message != null && message.contains("No browser session for LLM seat")) {
+                return true;
+            }
+            // Guard against (illegal) self-referential cause chains.
+            if (cur.getCause() == cur) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * The seat whose browser connection is gone, read off the throwable that
+     * stopped the game on the critical-error path, or {@code null} when the
+     * error names no seat (any other server/game error, a provider failure).
+     * <p>
+     * Both dead-connection shapes carry it: a bridge timeout wraps the seat in
+     * {@link LLMSeatDisconnectedException}, and the registry raises the same
+     * type when the transport has no browser session for the seat. Passing it
+     * to {@code endWithTechnicalWinner} leaves that seat out of the technical
+     * choice — the opponent wins.
+     * <p>
+     * Public static for the regression test, same pattern as
+     * {@link #isClientKeySeatConnectionLoss(Throwable)}.
+     */
+    public static UUID disconnectedSeatOf(Throwable error) {
+        LLMSeatDisconnectedException seatFailure = findSeatDisconnect(error);
+        return seatFailure == null ? null : seatFailure.getSeatId();
+    }
+
+    /** The typed dead-seat failure anywhere in the cause chain, or null. */
+    private static LLMSeatDisconnectedException findSeatDisconnect(Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            if (cur instanceof LLMSeatDisconnectedException) {
+                return (LLMSeatDisconnectedException) cur;
+            }
+            // Guard against (illegal) self-referential cause chains.
+            if (cur.getCause() == cur) {
+                break;
+            }
+        }
+        return null;
     }
 
     public boolean saveGame() {

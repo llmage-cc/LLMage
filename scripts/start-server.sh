@@ -4,7 +4,7 @@
 #
 # Runs from pre-built JARs in Mage.Server/release/lib/ and plugins/.
 # Edit the LLM_CONFIG block below to change models.
-# See LLM-README.md for full documentation.
+# See docs/player-guide/llm-opponents.md and docs/operator-guide/llm-providers.md.
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -50,7 +50,7 @@ JAVA_OPENS=(
 # Reasoning effort can also be overridden via LLM1_EFFORT / LLM2_EFFORT.
 #
 # Custom providers: set LLM{n}_ENDPOINT / LLM{n}_KEY / LLM{n}_CONTEXT_WINDOW
-# env vars (see "Custom Providers" in LLM-README.md). Endpoints must be
+# env vars (see "Provider recipes" in docs/operator-guide/llm-providers.md). Endpoints must be
 # OpenAI-compatible chat-completions URLs. Context window detection:
 # Ollama /api/show, or /v1/models for providers that expose context_length
 # there (OpenRouter, Groq, Cerebras, LM Studio). Providers that don't

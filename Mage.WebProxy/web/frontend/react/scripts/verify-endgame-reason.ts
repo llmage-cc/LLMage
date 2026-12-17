@@ -24,6 +24,7 @@
  * line from a previous game must not outvote a `concede` from the wire.
  */
 import {
+  END_DIALOG_SEAT_DISCONNECTED_NOTE,
   END_DIALOG_TECHNICAL_ERROR_NOTE,
   END_DIALOG_TECHNICAL_NOTE,
   END_DIALOG_TITLES,
@@ -54,6 +55,21 @@ const STALE_LOG = true // the log carries the terminal-failure line
   const noLog = endDialogKind(true, 3, false, 'llm_failure')
   check('llm_failure + win + 3 seats WITHOUT the log line -> technical (no log needed)',
     noLog === 'technical-victory', noLog)
+}
+
+// ── 2c. seat_disconnected: a dead client-key connection is not a played win ──
+// (settled contract: the seat never answered because its browser connection
+// was gone; the game must not read as an ordinary victory. Same technical win
+// as llm_failure — the player did not earn it by playing.)
+{
+  for (const seats of [2, 3, 4]) {
+    const got = endDialogKind(true, seats, false, 'seat_disconnected')
+    check(`seat_disconnected + win + ${seats} seats -> technical (lost connection, not a played win)`,
+      got === 'technical-victory', got)
+  }
+  const stale = endDialogKind(true, 2, STALE_LOG, 'seat_disconnected')
+  check('seat_disconnected beats the stale fatal-log fallback (field wins)',
+    stale === 'technical-victory', stale)
 }
 
 // ── 3. any other present reason wins over the inference ──
@@ -102,7 +118,7 @@ const STALE_LOG = true // the log carries the terminal-failure line
 
 // ── 5. a loss is a loss, whatever the reason says ──
 {
-  for (const reason of ['llm_failure', 'concede', 'timeout', 'idle', 'quit', 'unknown']) {
+  for (const reason of ['llm_failure', 'seat_disconnected', 'concede', 'timeout', 'idle', 'quit', 'unknown']) {
     check(`loss + ${reason} -> defeat`, endDialogKind(false, 2, STALE_LOG, reason) === 'defeat')
   }
   check('loss + absent reason -> defeat', endDialogKind(false, 2, false, undefined) === 'defeat')
@@ -115,6 +131,10 @@ const STALE_LOG = true // the log carries the terminal-failure line
   check('technical note still names the LLM provider failure',
     END_DIALOG_TECHNICAL_NOTE.includes('LLM provider failure')
       && END_DIALOG_TECHNICAL_NOTE.includes('forfeit'))
+  check('seat-disconnected note names the lost connection, not a provider failure',
+    END_DIALOG_SEAT_DISCONNECTED_NOTE.includes('connection')
+      && END_DIALOG_SEAT_DISCONNECTED_NOTE.includes('forfeit')
+      && !END_DIALOG_SEAT_DISCONNECTED_NOTE.includes('provider failure'))
   check('technical-error title names the server error, never a victory',
     END_DIALOG_TITLES['technical-error'] === 'Game ended on server error'
       && !END_DIALOG_TITLES['technical-error'].includes('Victory'))

@@ -143,7 +143,7 @@ export function handleMessage(
       break
 
     case 'start_game': {
-      // F5 (2026-09-14 F-A14): a NEW game in one session must start with an
+      // A NEW game in one session must start with an
       // empty game log. The previous game's result otherwise sits above the new
       // game's start, so the log contradicts itself in one scroll. A rejoin
       // re-announces the SAME gameId and keeps the log (markGameStart returns

@@ -6,13 +6,13 @@ The desktop client is the Java application you run on your own computer. It conn
 
 ## Start the client
 
-Start it from a built checkout:
+Start it from the unpacked `mage-client.zip` archive:
 
 ```bash
-scripts/start-client.sh
+./mage-client/startClient.sh
 ```
 
-The script runs `mage.client.MageFrame` with the jars from the client's release directory and a 4 GB heap. It needs a completed build; if the release directory is missing, see [Installation](../getting-started/installation.md). The connect window opens with the server address you used last.
+The archive carries its own `lib/` directory and launcher scripts and runs from wherever you unpack it; see [Build the desktop client](../getting-started/installation.md#build-the-desktop-client) for the build and unpack steps. The repository's `scripts/start-client.sh` runs `mage.client.MageFrame` with the jars from `Mage.Client/release/lib/` and a 4 GB heap, so it only works after you populate that directory with the client jars yourself. The connect window opens with the server address you used last.
 
 ## Connect to a server
 
@@ -113,9 +113,9 @@ Each row under **Other Players** has a type, a name, a deck field and, for `Comp
 
 | Tab | Contents |
 |---|---|
-| Core | Model, API endpoint, API key, reasoning effort, thinking switch, temperature, token limit, timeout. |
+| Core | Model, API endpoint, API key, API dialect, reasoning effort, thinking switch, temperature, token limit, timeout. |
 | Behavior | Streaming, verbose logging, deck assessment, concede permission, REASON-line request, transcript directory. |
-| Personality | Personality switch, personality name, bot name. |
+| Personality | Personality switch (off by default), personality name, bot name. |
 | Conversation | Maximum exchanges, history size, thinking size per message. |
 | Summarization | Trigger size, context ratio, model context window, target size, target ratio, exchanges kept. |
 

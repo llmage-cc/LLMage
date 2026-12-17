@@ -3,6 +3,7 @@ import { useGameStore } from '@/store/gameStore'
 import { formatDurationWindow } from '@/utils/replayRows'
 import { buildGameLogText, gameLogFileName } from '@/utils/gameLog'
 import {
+  END_DIALOG_SEAT_DISCONNECTED_NOTE,
   END_DIALOG_TECHNICAL_ERROR_NOTE,
   END_DIALOG_TECHNICAL_NOTE,
   END_DIALOG_TITLES,
@@ -18,14 +19,15 @@ import {
  * GameEndDialog.java txtDurationGame/txtDurationMatch — the web dialog renders
  * them as a section; this dialog has no tab machinery).
  *
- * A win caused by an opponent's TERMINAL LLM-provider failure is presented
- * distinctly from a played-out win: the title reads
+ * A win caused by an opponent's TERMINAL LLM-provider failure — or by the
+ * opponent's lost client-key connection (endReason "seat_disconnected") — is
+ * presented distinctly from a played-out win: the title reads
  * "Victory (by forfeit)" and a note names the cause. The discriminator is the
  * authoritative `endReason` the proxy puts on the rich game_over frame for the
- * viewer's own seat ("llm_failure" -> forfeit win, any other recorded reason ->
- * ordinary win). Only when the field is absent (a stock/older server, or a
- * watcher's null) does it fall back to the two-seat fatal-log-line inference —
- * see utils/endGame.ts for the full precedence.
+ * viewer's own seat ("llm_failure" and "seat_disconnected" -> forfeit win, any
+ * other recorded reason -> ordinary win). Only when the field is absent (a
+ * stock/older server, or a watcher's null) does it fall back to the two-seat
+ * fatal-log-line inference — see utils/endGame.ts for the full precedence.
  *
  * A win the ENGINE awarded on a critical server/game error ("technical_error",
  * GameImpl.endWithTechnicalWinner) is a THIRD case:
@@ -81,7 +83,9 @@ export function GameEndDialog({ result }: { result: string }) {
   const endNote = isServerError
     ? END_DIALOG_TECHNICAL_ERROR_NOTE
     : isTechnical
-      ? END_DIALOG_TECHNICAL_NOTE
+      ? gameEnd?.endReason === 'seat_disconnected'
+        ? END_DIALOG_SEAT_DISCONNECTED_NOTE
+        : END_DIALOG_TECHNICAL_NOTE
       : null
 
   const handleClose = () => {

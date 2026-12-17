@@ -477,7 +477,7 @@ section('(g) reload survival — post-reload rejoin is not a new game')
   deliver({ type: 'start_game', gameId: 'G-NEW-AFTER-RELOAD' } as ServerMessage)
   check('a genuinely new game still fires game-start', played.length === 1 && played[0]!.id === 'game-start', JSON.stringify(played))
 
-  // Log-keep (F-A14): a rejoin keeps the log; a new game resets it.
+  // Log-keep: a rejoin keeps the log; a new game resets it.
   useGameStore.setState({ eventLog: [] })
   sessionStore.set('xmage-active-game', 'G-LOG-KEEP')
   forgetGameKey()                       // module clean; re-populate storage only

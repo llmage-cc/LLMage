@@ -15,7 +15,10 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mage.test.player.TestLLMPlayer;
 
+import java.io.IOException;
+import java.util.Collection;
 import java.util.UUID;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Pins the sideboard-terminal-failure contract: when an LLM call in
@@ -47,12 +50,22 @@ import java.util.UUID;
  * browser runner reports for HTTP 400/403/5xx). The throw must NOT escape, and
  * {@code match.hasEnded()} must be true afterwards (so the table would be
  * closed, not left non-FINISHED).
+ *
+ * <p>One exception is a prompt the client-key bridge could not DELIVER
+ * ("No browser session for LLM seat" / "LLM bridge unavailable:"). It was never
+ * seen by the model, so the sideboard phase re-sends it on a bounded ladder
+ * (2/4/8/16/30/30 s inside 90 s) and can recover the match. Timeouts and
+ * provider failures stay terminal on the first call, and a persistent delivery
+ * failure still ends the match exactly like before.
  */
 public class LLMSideboardTerminalFailureTest extends CardTestPlayerBaseLLM {
 
     /** A retryable provider failure: the shape a reported 400/403/5xx takes. */
     private static final String PROVIDER_FAILURE =
             "LLM API call failed: runner provider call failed: HTTP 400 unknown field 'thinking'";
+
+    /** The recovered answer: a real, legal swap the submitted deck must show. */
+    private static final String RECOVERED_ANSWER = "IN:\nGrizzly Bears\n\nOUT:\nForest";
 
     private TestMatch match;
 
@@ -95,6 +108,10 @@ public class LLMSideboardTerminalFailureTest extends CardTestPlayerBaseLLM {
         match.addGame();
 
         Deck seatDeck = new Deck();
+        // One maindeck card so a recovered answer can be a REAL legal swap
+        // (IN Grizzly Bears / OUT Forest) and the submitted deck proves which
+        // answer was applied.
+        seatDeck.getCards().add(maindeckCard());
         seatDeck.getSideboard().add(sideboardCard());
 
         match.addPlayer(playerA.getComputerPlayer(), seatDeck);
@@ -108,8 +125,12 @@ public class LLMSideboardTerminalFailureTest extends CardTestPlayerBaseLLM {
         return playerA.getComputerPlayer().getId();
     }
 
+    private TestLLMPlayer llm() {
+        return (TestLLMPlayer) playerA.getComputerPlayer();
+    }
+
     private FailingSideboardStubClient client() {
-        return (FailingSideboardStubClient) ((TestLLMPlayer) playerA.getComputerPlayer()).clientForTest();
+        return (FailingSideboardStubClient) llm().clientForTest();
     }
 
     /**
@@ -156,6 +177,115 @@ public class LLMSideboardTerminalFailureTest extends CardTestPlayerBaseLLM {
                 match.getPlayer(llmId()).hasQuit());
     }
 
+    // ------------------------------------------------------------------
+    // Bounded recovery for an UNDELIVERED prompt
+    // ------------------------------------------------------------------
+
+    /**
+     * When the client-key bridge has no browser session for the seat, the
+     * sideboard prompt was NEVER DELIVERED. Two delivery failures inside a
+     * browser relink window must recover: the same chat is re-sent, the recovered
+     * answer is applied to the registered deck, and the match goes on.
+     */
+    @Test
+    public void undeliveredPromptRecoversInsteadOfForfeitingTheMatch() {
+        FailingSideboardStubClient client = client();
+        // Shortened ladder so the test does not wait the production 2 + 4 s.
+        llm().setSideboardDeliveryRecoveryForTest(5_000L, 1L, 1L);
+        client.failAtCall = 0;                 // the fixture default fails call 1 forever
+        client.failFirstCalls = 2;             // the relink window: two undelivered prompts
+        client.failure = undeliveredPromptFailure();
+        client.firstAnswer = RECOVERED_ANSWER;
+
+        match.sideboard();
+
+        Assert.assertEquals("two undelivered sideboard chats must be re-attempted, then the "
+                        + "recovered answer and the revised strategy must both run: 4 chat "
+                        + "calls (calls=" + client.chatCalls + ")",
+                4, client.chatCalls);
+        Assert.assertFalse("a recovered sideboard prompt must NOT end the match",
+                match.hasEnded());
+        Assert.assertFalse("the recovering seat must not be marked quit",
+                match.getPlayer(llmId()).hasQuit());
+
+        Deck submitted = match.getPlayer(llmId()).getDeck();
+        Assert.assertNotNull("the sideboard deck must still have been submitted", submitted);
+        Assert.assertTrue("the recovered answer's IN card must be in the submitted maindeck: "
+                        + names(submitted.getMaindeckCards()),
+                hasCard(submitted.getMaindeckCards(), "Grizzly Bears"));
+        Assert.assertTrue("the recovered answer's OUT card must be in the submitted sideboard: "
+                        + names(submitted.getSideboard()),
+                hasCard(submitted.getSideboard(), "Forest"));
+    }
+
+    /**
+     * A bridge that never comes back must still end the match cleanly, exactly
+     * like today — the recovery only buys time, it does not change the final
+     * semantics. Pins that the re-attempt ladder is BOUNDED (the six pinned
+     * waits → at most 7 chat calls) instead of looping for the 90 s budget.
+     */
+    @Test
+    public void persistentUndeliveredPromptStillEndsMatchAfterBoundedRetries() {
+        FailingSideboardStubClient client = client();
+        // Shortened ladder: six 1 ms waits inside a 5 s budget (production:
+        // 2/4/8/16/30/30 s inside 90 s — same six-wait ladder).
+        llm().setSideboardDeliveryRecoveryForTest(5_000L, 1L, 1L, 1L, 1L, 1L, 1L);
+        client.failure = undeliveredPromptFailure();   // failAtCall = 1: every call fails
+
+        match.sideboard();
+
+        Assert.assertEquals("the undelivered re-attempt ladder must be BOUNDED to the six "
+                        + "pinned waits: 1 attempt + 6 re-attempts = 7 chat calls (calls="
+                        + client.chatCalls + ")",
+                7, client.chatCalls);
+        Assert.assertTrue("a persistent delivery failure must still END the match "
+                + "(the table must not wedge in SIDEBOARDING)", match.hasEnded());
+        Assert.assertTrue("the seat must be marked quit so closeTable()/matchEnd() run",
+                match.getPlayer(llmId()).hasQuit());
+    }
+
+    /**
+     * Budget guard: a phase budget that leaves no room for the next wait must
+     * stop the recovery immediately instead of overshooting it.
+     */
+    @Test
+    public void zeroBudgetStopsTheRecoveryBeforeAnyWait() {
+        FailingSideboardStubClient client = client();
+        llm().setSideboardDeliveryRecoveryForTest(0L, 1L, 1L, 1L);
+        client.failure = undeliveredPromptFailure();
+
+        match.sideboard();
+
+        Assert.assertEquals("a 0 ms budget must not serve a single wait (calls="
+                + client.chatCalls + ")", 1, client.chatCalls);
+        Assert.assertTrue("the match must still end on the terminal path", match.hasEnded());
+        Assert.assertTrue("the seat must be marked quit", match.getPlayer(llmId()).hasQuit());
+    }
+
+    /**
+     * NEGATIVE CONTROL, the other half of the pinned rule: a browser TIMEOUT is
+     * a prompt that REACHED the seat and went unanswered. Re-sending it is not
+     * safe (the seat may answer both) and the client-key timeout policy makes
+     * the first one terminal, so it must NOT be retried — the match ends on the
+     * first call exactly as before.
+     */
+    @Test
+    public void deliveredButUnansweredTimeoutStillEndsMatchImmediately() {
+        FailingSideboardStubClient client = client();
+        // Same shortened ladder as the recovery test: if a timeout were
+        // (wrongly) classed as undelivered, this would make 2-3 chat calls.
+        llm().setSideboardDeliveryRecoveryForTest(5_000L, 1L, 1L, 1L, 1L, 1L, 1L);
+        client.failure = bridgeTimeoutFailure();
+
+        match.sideboard();
+
+        Assert.assertEquals("a delivered-but-unanswered TIMEOUT must not be retried — "
+                        + "exactly one chat call (calls=" + client.chatCalls + ")",
+                1, client.chatCalls);
+        Assert.assertTrue("a timeout must still END the match immediately", match.hasEnded());
+        Assert.assertTrue("the seat must be marked quit", match.getPlayer(llmId()).hasQuit());
+    }
+
     /**
      * Root-cause pin: the stub's failure shape is NOT the exhausted-ladder
      * signature the old gate keyed on. This documents why the pre-fix predicate
@@ -186,8 +316,14 @@ public class LLMSideboardTerminalFailureTest extends CardTestPlayerBaseLLM {
      */
     static class FailingSideboardStubClient extends LLMClient {
         private int chatCalls;
+        /** Fail every chat() from this 1-based index onward (0 = off). */
         int failAtCall;
-        private final String firstAnswer;
+        /** Fail only the first N chat() calls (0 = off) — the recovery tests. */
+        int failFirstCalls;
+        /** The exact client failure shape a failing chat() throws. */
+        RuntimeException failure = new RuntimeException(PROVIDER_FAILURE);
+        /** Answer returned by a successful chat(); the recovery test replaces it. */
+        String firstAnswer;
 
         FailingSideboardStubClient(LLMConfig config, int failAtCall, String firstAnswer) {
             super(config);
@@ -205,11 +341,10 @@ public class LLMSideboardTerminalFailureTest extends CardTestPlayerBaseLLM {
         @Override
         public LLMResponse chat(String systemPrompt, String userPrompt) {
             chatCalls++;
-            if (chatCalls >= failAtCall) {
-                // Retryable by every classification the old predicate used — this is
-                // the shape that fell through the thrownAfterFullLadder gate to the
-                // rethrow (LLMClient.chat wraps failures exactly like this).
-                throw new RuntimeException(PROVIDER_FAILURE);
+            boolean fail = (failFirstCalls > 0 && chatCalls <= failFirstCalls)
+                    || (failAtCall > 0 && chatCalls >= failAtCall);
+            if (fail) {
+                throw failure;
             }
             return new LLMResponse("stub thinking", firstAnswer);
         }
@@ -250,6 +385,61 @@ public class LLMSideboardTerminalFailureTest extends CardTestPlayerBaseLLM {
         CardInfo info = CardRepository.instance.findCard("Grizzly Bears", true);
         Assert.assertNotNull("[TEST] sideboard card must exist in the card repository", info);
         return info.createCard();
+    }
+
+    private static Card maindeckCard() {
+        CardInfo info = CardRepository.instance.findCard("Forest", true);
+        Assert.assertNotNull("[TEST] maindeck card must exist in the card repository", info);
+        return info.createCard();
+    }
+
+    private static boolean hasCard(Collection<Card> cards, String name) {
+        for (Card c : cards) {
+            if (name.equals(c.getName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String names(Collection<Card> cards) {
+        StringBuilder sb = new StringBuilder("[");
+        for (Card c : cards) {
+            if (sb.length() > 1) {
+                sb.append(", ");
+            }
+            sb.append(c.getName());
+        }
+        return sb.append(']').toString();
+    }
+
+    /**
+     * The EXACT failure shape {@code LLMClient.chat} raises for an UNDELIVERED
+     * client-key prompt: {@code IllegalStateException("No browser session for
+     * LLM seat …")} from {@code LLMBridgeRegistry.request}, wrapped by
+     * {@code LLMClient.sendViaBridge} into {@code IOException("LLM bridge
+     * unavailable: …")}, wrapped by {@code chat()} into
+     * {@code RuntimeException("LLM API call failed: …")}.
+     */
+    private static RuntimeException undeliveredPromptFailure() {
+        String registryMessage = "No browser session for LLM seat PlayerA (seatId="
+                + UUID.randomUUID() + ") — the browser that configured this seat must stay "
+                + "connected, or the seat must be configured with a server-side key.";
+        IOException bridge = new IOException("LLM bridge unavailable: " + registryMessage,
+                new IllegalStateException(registryMessage));
+        return new RuntimeException("LLM API call failed: " + bridge.getMessage(), bridge);
+    }
+
+    /**
+     * The EXACT shape of a DELIVERED prompt the seat never answered:
+     * {@code IOException("Browser LLM call timed out after Ns")} caused by
+     * {@code TimeoutException}, wrapped by {@code chat()}.
+     */
+    private static RuntimeException bridgeTimeoutFailure() {
+        String message = "Browser LLM call timed out after 120s (requestId="
+                + UUID.randomUUID() + ")";
+        return new RuntimeException("LLM API call failed: " + message,
+                new IOException(message, new TimeoutException("browser did not answer")));
     }
 
     /** Exposes the protected classifier without touching live LLM state. */

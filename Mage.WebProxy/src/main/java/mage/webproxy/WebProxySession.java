@@ -4851,8 +4851,8 @@ public class WebProxySession {
             return;
         }
         spectator = false; // rejoining a seated game = player
-        // F-REJOIN-2 (two-browser repro 2026-09-27): record the game id NOW.
-        // Until the server's re-sent GAME_INIT is finally processed client-side
+        // Two-browser rejoin: record the game id NOW. Until the server's re-sent
+        // GAME_INIT is finally processed client-side
         // (held by SessionImpl with the connect flow, measured ~2 s), the fresh
         // client's currentGameId is still null. cleanup()'s keep-alive decision
         // reads exactly this field — a browser close inside that window

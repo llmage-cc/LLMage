@@ -27,7 +27,7 @@ The **Auto-scroll** checkbox keeps the newest block in view. Turn it off to read
 
 The desktop client has the same material in a separate window. Select **LLM Chat** on the game toolbar, or type `/llm` (or `\llm`) in chat, to open **LLM History**.
 
-The window holds one tab per LLM seat, titled with the seat name and model. Each tab header reads `Player: … | Model: … | Exchanges: … | Context: … | Messages: …`, and the tab title gains a dot while that seat is streaming. The body is the conversation in order: system prompt, then each prompt and answer. Reasoning text appears inline when the provider returns it.
+The window holds one tab per LLM seat, titled with the seat name and model. Each tab header reads `Player: … | Model: … | Exchanges: … | Context: … | Messages: …`, and the tab title gains a dot while that seat is streaming. The body is the conversation in order: system prompt, then each prompt and answer. Reasoning text appears inline when the provider returns it, in a section labelled `THINKING` or `THINKING (SUMMARY)` when the provider wrote a summary rather than raw reasoning; when the stored message carries the hidden-reasoning marker, the window shows `This model does not share its reasoning.` instead.
 
 ## Who can see an LLM's chat
 
@@ -51,7 +51,9 @@ Three different streams are easy to confuse:
 - **Game Log** is the engine's own account of the game: lands played, spells cast, attacks, life changes, and results, each attributed to the seat that acted. Bot actions appear under the bot's name, mixed with yours. It shows what happened, never why.
 - **LLM** is the model conversation: prompts, reasoning, and answers. It shows why, and it is the only place the seat's intent is visible.
 
-A provider failure is visible in the game log as a line naming the seat and `LLM provider failure`. In the web client that line is highlighted and the redundant loss announcement that follows it is suppressed, so the reason stays readable. A two-seat win by this route shows **Victory (by forfeit)** with a note that the opponent forfeited.
+When a provider failure forfeits a seat, the game log shows `LLM provider failure` on that seat's line. In the web client that line is highlighted and the redundant loss announcement that follows it is suppressed, so the reason stays readable. A two-seat win by this route shows **Victory (by forfeit)** with a note that the opponent forfeited. An exhausted provider failure during ordinary priority instead logs the legal pass-priority fallback and the match continues.
+
+A client-key seat whose browser connection is not restored within the proxy's grace period also forfeits, but the game records `seat_disconnected`, not `llm_failure`. The game log shows `LLM seat disconnected; no answer before the grace period expired.` and the opponent wins as the ordinary winner — the engine awards no random technical result and the seat that lost its connection never wins. The web dialog keeps the **Victory (by forfeit)** title and swaps the note to `Opponent lost the connection — the seat disconnected and forfeited. The game did not play out.` A game the engine itself stopped with a technical result instead shows **Game ended on server error** with the note `The server hit a critical error and could not continue the game. A result was awarded automatically — the game did not play out.`
 
 ## Transcript files
 
@@ -92,7 +94,7 @@ Two kinds of file can land beside the transcript for the same game.
 | File | Contents |
 |---|---|
 | `<player>_<model>_postgame-<timestamp>.txt` | The seat's reflection: how the game went, what it did well and badly, what was outside its control, whether the plan held, a self-rating, any engine problems it noticed, an engine-experience rating, and whether it had fun. In a multi-game match the file also holds the match review written for sideboarding. A separate post-game file holds the revised strategy written after sideboarding. |
-| `<player>_<model>_sideboard-<timestamp>.txt` | The sideboard exchange: the model's answer, its reasoning, the swaps applied, and the resulting maindeck and sideboard counts. Written whenever the sideboard phase runs with a non-empty sideboard, including when the seat decides on no changes. |
+| `<player>_<model>_sideboard-<timestamp>.txt` | The sideboard exchange: the answer actually applied, its reasoning, rejected illegal answers and violations, and the resulting maindeck and sideboard counts. A terminal failure instead records that the match quit with no deck changes. |
 
 The reflection runs after the game has been recorded, on its own thread. A slow or failed reflection costs the file and a loud log line, never the match: the result stands and the next game starts on time.
 
@@ -109,6 +111,7 @@ An operator can turn on verbose LLM logging, and the **Behavior** tab exposes th
 
 - `LLM request body: N chars` before each request, which shows how large the prompt has grown.
 - `LLM conversation summarized: X msgs -> Y chars`, printed when old history is compressed.
+- Empty-answer lines distinguish returned reasoning, billed reasoning tokens, and billed completion tokens when available; hidden reasoning is not reported as absent.
 
 Verbose output is large and includes the seat's view of hidden cards, so leave it off for normal play and enable it only while diagnosing a seat.
 

@@ -7,6 +7,7 @@ import mage.cards.Card;
 import mage.cards.TransformingDoubleFacedCard;
 import mage.constants.SpellAbilityCastMode;
 import mage.constants.SpellAbilityType;
+import mage.constants.SubType;
 import mage.game.Game;
 
 import java.util.Set;
@@ -16,12 +17,20 @@ import java.util.UUID;
  * @author weirddan455, JayDi85, notgreat
  */
 public class SpellTransformedAbility extends SpellAbility {
+    private static final long serialVersionUID = -4063857884447541011L; // save-compat pin: 1.4.63V1 corpus
 
     protected final String manaCost; //This variable is only used for rules text
 
     public SpellTransformedAbility(Card card, String manaCost) {
         super(card.getSecondFaceSpellAbility());
         this.newId();
+
+        // verify check: make sure targets setup of second side done before alternative spell create, e.g. disturb on aura
+        if (card.getSecondCardFace().hasSubtype(SubType.AURA, null) 
+              && this.getTargets().isEmpty()) {
+            // how-to fix: add left spell ability after second side targets setup
+            throw new IllegalArgumentException("Wrong code usage: transformed spell ability must be added after the aura target of the second face - " + card.getName());
+        }
 
         // getSecondFaceSpellAbility() already verified that second face exists
         this.setCardName(card.getSecondCardFace().getName());

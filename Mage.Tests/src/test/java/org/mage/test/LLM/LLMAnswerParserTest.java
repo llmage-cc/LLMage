@@ -181,6 +181,34 @@ public class LLMAnswerParserTest {
     }
 
     /**
+     * A count below one is not a count. {@code "0x Duress"} used to be coerced
+     * to one copy by {@code Math.max(1, ...)}, so a plan that asked for zero
+     * moved a card. The entry must stay unresolved instead — exactly like an
+     * unknown card — so the caller's correction flow owns it. Covers both
+     * places the count is read: the line prefix and a piece inside a
+     * multi-card line.
+     */
+    @Test
+    public void zeroCountLeavesTheEntryUnresolvedInsteadOfOneCopy() {
+        List<LLMAnswerParser.CardListEntry> standalone =
+                LLMAnswerParser.parseCardListEntries("0x Duress");
+        Assert.assertEquals(1, standalone.size());
+        Assert.assertEquals("the prefixed line stays whole, so it cannot resolve as Duress",
+                "0x Duress", standalone.get(0).name());
+        Assert.assertEquals("a zero count must never move one copy",
+                Collections.singletonList("0x Duress"),
+                LLMAnswerParser.parseCardList("0x Duress"));
+
+        List<String> deckLegalNames = Arrays.asList("Duress", "Massacre", "Haywire Mite");
+        Assert.assertEquals("a zero count in front of the first piece keeps the line unresolved",
+                Collections.singletonList("0x Duress"),
+                LLMAnswerParser.parseCardList("0x Duress", deckLegalNames));
+        Assert.assertEquals("a zero count inside a multi-card line vetoes the split",
+                Collections.singletonList("Massacre 0x Duress"),
+                LLMAnswerParser.parseCardList("Massacre 0x Duress", deckLegalNames));
+    }
+
+    /**
      * End-to-end over the exact slicing {@code applySideboardChanges} does on a
      * markdown answer: the IN:/OUT: markers sit inside "**", and the sections
      * still parse to card names only.

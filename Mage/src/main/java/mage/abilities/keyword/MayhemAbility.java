@@ -21,10 +21,15 @@ import java.util.UUID;
  * @author TheElk801
  */
 public class MayhemAbility extends SpellAbility {
+    private static final long serialVersionUID = -6148315123893585649L; // save-compat pin: 1.4.63V1 corpus
 
     public static final String MAYHEM_ACTIVATION_VALUE_KEY = "mayhemActivation";
 
     private final String rule;
+
+    public static Watcher createWatcher() {
+        return new MayhemWatcher();
+    }
 
     public MayhemAbility(Card card, String manaString) {
         super(card.getSpellAbility());

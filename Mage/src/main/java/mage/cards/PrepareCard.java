@@ -83,6 +83,8 @@ public abstract class PrepareCard extends CardWithSpellOption {
         return new PreparedSpellCopy(getSpellCard(), permanentId);
     }
 
+    // Fork-only API retained for the LLM decision layer (upstream deleted it in
+    // 1.4.63V2): a prepare half is only castable once prepared, never from hand.
     @Override
     public boolean isMainCardCastOptionAvailable(Game game) {
         return true;
@@ -92,5 +94,6 @@ public abstract class PrepareCard extends CardWithSpellOption {
     public boolean isSpellCardCastOptionAvailable(Game game) {
         return false;
     }
+
 
 }

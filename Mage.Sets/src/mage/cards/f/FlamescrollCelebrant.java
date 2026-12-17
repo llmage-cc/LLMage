@@ -26,6 +26,7 @@ import java.util.UUID;
  * @author TheElk801
  */
 public final class FlamescrollCelebrant extends ModalDoubleFacedCard {
+    private static final long serialVersionUID = 7804074497891460890L; // save-compat pin: 1.4.63V1 corpus
 
     public FlamescrollCelebrant(UUID ownerId, CardSetInfo setInfo) {
         super(
@@ -95,8 +96,8 @@ class FlamescrollCelebrantTriggeredAbility extends TriggeredAbilityImpl {
         if (!game.getOpponents(event.getPlayerId()).contains(getControllerId())) {
             return false;
         }
-        StackAbility stackAbility = (StackAbility) game.getStack().getStackObject(event.getSourceId());
-        if (stackAbility.getStackAbility().isManaActivatedAbility()) {
+        StackAbility stackAbility = (StackAbility) game.getStack().getStackObject(event.getTargetId());
+        if (stackAbility == null || stackAbility.getStackAbility().isManaActivatedAbility()) {
             return false;
         }
         getEffects().setTargetPointer(new FixedTarget(event.getPlayerId()));

@@ -276,6 +276,7 @@ public class IsochronScepterTest extends CardTestPlayerBase {
         setChoice(playerA, false);
         addTarget(playerA, "Autochthon Wurm");
         setChoice(playerA, "Replicate"); // order the two triggers
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, false); // retain target for all three copies
         setChoice(playerA, false);
         setChoice(playerA, false);
@@ -345,6 +346,7 @@ public class IsochronScepterTest extends CardTestPlayerBase {
         waitStackResolved(1, PhaseStep.POSTCOMBAT_MAIN, playerA, true);
         checkStackSize("two cast copies and only the first replicate trigger", 1, PhaseStep.POSTCOMBAT_MAIN, playerA, 3);
         checkStackObject("second casting does not reuse the first payment", 1, PhaseStep.POSTCOMBAT_MAIN, playerA, "Replicate", 1);
+        setChoice(playerA, false); // batch: choose targets for the copies (keeps the per-copy prompts)
         setChoice(playerA, false); // retain the first spell's target for both replicate copies
         setChoice(playerA, false);
 

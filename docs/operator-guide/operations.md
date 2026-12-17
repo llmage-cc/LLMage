@@ -21,6 +21,12 @@ A healthy start ends with `Started MAGE server - listening on ...`. A server pro
 without that line in the log is either still scanning cards or failed before binding the socket;
 read the log from the top rather than the tail.
 
+The same health check reaps abandoned lobby tables. It removes a table only when it is still
+`WAITING` or `READY_TO_START`, no tournament is attached, nobody has ever joined it, and its
+creation time is at least 24 hours old. A running or finished table, a table that was joined even
+if the player later left, and a table whose creation time is unknown are all kept. The removal is
+logged as `Removing idle table nobody ever joined: '<name>' (id ..., created ...)`.
+
 ## Logs
 
 | File | Written by | Contents |
@@ -240,9 +246,11 @@ tar --zstd -cf "pre-upgrade-$STAMP.tar.zst" db saved Mage.Server/config/config.x
 
 # 3. Build and stage the new release
 export MAVEN_OPTS=-Xmx9g
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
+mvn -Pwebui -pl Mage.WebProxy -am install -DskipTests -Pllmage
+(cd Mage.WebProxy/web/frontend/react && npm ci && npm run build)
 (cd Mage.Server && mvn package assembly:single -DskipTests)
-scripts/deploy-release.sh
+XMAGE_WEBUI=1 scripts/deploy-release.sh
 
 # 4. Refresh plugin symlinks
 scripts/bootstrap-plugins.sh

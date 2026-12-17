@@ -13,6 +13,7 @@ import mage.util.functions.StackObjectCopyApplier;
 import java.util.UUID;
 
 public interface StackObject extends MageObject, Controllable {
+    public static final long serialVersionUID = -6640989025539472741L; // save-compat pin: 1.4.63V1 corpus
 
     boolean resolve(Game game);
 
@@ -30,6 +31,24 @@ public interface StackObject extends MageObject, Controllable {
 
     boolean chooseNewTargets(Game game, UUID playerId, boolean forceChange, boolean onlyOneTarget, Predicate<MageItem> newTargetFilterPredicate);
 
+    /**
+     * As the five-argument overload, but with a batch decision already made.
+     * {@code keepTargets} true leaves every target unchanged and asks nothing;
+     * this is the "Keep all targets" answer for a batch of spell copies.
+     */
+    boolean chooseNewTargets(Game game, UUID playerId, boolean forceChange, boolean onlyOneTarget,
+                             Predicate<MageItem> newTargetFilterPredicate, boolean keepTargets);
+
+    /**
+     * Checks "could target" of the copy effects (see 707.10d, 707.10e): the player or object must be a legal target
+     * for each target of the spell or ability, checked for the controller of the spell or ability.
+     * <p>
+     * It's not the targets check on resolve - that check is done by the targets themselves.
+     *
+     * @param game
+     * @param targetId player or object to check
+     * @return false for a spell or ability without targets
+     */
     boolean canTarget(Game game, UUID targetId);
 
     void createCopyOnStack(Game game, Ability source, UUID newControllerId, boolean chooseNewTargets);

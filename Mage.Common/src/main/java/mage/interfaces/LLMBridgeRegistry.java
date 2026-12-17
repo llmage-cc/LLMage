@@ -161,8 +161,10 @@ public final class LLMBridgeRegistry {
      * arrives, the timeout elapses, or the exchange fails.
      *
      * @return the raw provider response (decision payload)
-     * @throws IllegalStateException transport not registered or no browser
-     *                               session for the seat
+     * @throws LLMSeatDisconnectedException the transport has no browser session
+     *                               for the seat (an {@link IllegalStateException}
+     *                               carrying the seat id)
+     * @throws IllegalStateException transport not registered
      * @throws TimeoutException      browser did not answer in time
      * @throws RuntimeException      browser-reported failure (message carries
      *                               the provider error text)
@@ -182,10 +184,14 @@ public final class LLMBridgeRegistry {
             }
             boolean delivered = t.deliver(payload);
             if (!delivered) {
-                throw new IllegalStateException("No browser session for LLM seat "
-                        + payload.playerName + " (seatId=" + payload.seatId + ") — "
-                        + "the browser that configured this seat must stay connected, or "
-                        + "the seat must be configured with a server-side key.");
+                // Typed so the seat travels with the failure: a game stopped on
+                // it must leave this seat out of the technical winner choice
+                // (settled contract). Same message as before this type existed.
+                throw new LLMSeatDisconnectedException(payload.seatId,
+                        "No browser session for LLM seat "
+                                + payload.playerName + " (seatId=" + payload.seatId + ") — "
+                                + "the browser that configured this seat must stay connected, or "
+                                + "the seat must be configured with a server-side key.");
             }
             try {
                 return future.get(payload.timeoutSeconds, TimeUnit.SECONDS);

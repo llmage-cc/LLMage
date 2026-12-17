@@ -41,6 +41,9 @@ import java.util.*;
  */
 public class StackAbility extends StackObjectImpl implements Ability {
 
+    // save-compat pin: scripts/serial-uid-manifest.txt must stay byte-identical for .game replays.
+    private static final long serialVersionUID = -6861451444053504744L;
+
     private static final List<CardType> emptyCardType = Collections.unmodifiableList(new ArrayList<>());
     private static final List<String> emptyString = Collections.unmodifiableList(new ArrayList<>());
     private static final ManaCosts<ManaCost> emptyCost = new ManaCostsImpl<>();
@@ -755,7 +758,7 @@ public class StackAbility extends StackObjectImpl implements Ability {
         if (newTargetFilterPredicate != null) {
             newStackAbility.chooseNewTargets(game, newControllerId, true, false, newTargetFilterPredicate);
         } else if (chooseNewTargets || applier != null) { // if applier is non-null but predicate is null then it's extra
-            newStackAbility.chooseNewTargets(game, newControllerId);
+            newStackAbility.chooseNewTargets(game, newControllerId, false, false, null, keepAllTargetsForCopyBatch);
         }
 
         game.fireEvent(new CopiedStackObjectEvent(this, newStackAbility, newControllerId));

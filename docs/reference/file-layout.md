@@ -6,7 +6,7 @@ Where things live: the modules that make up the build, the directories the serve
 
 ## Repository modules
 
-The Maven reactor builds twelve modules: nine ship runtime code, two hold tests and card-data verification, and one aggregates coverage reports.
+The default Maven reactor builds eleven modules: eight ship runtime code, two hold tests and card-data verification, and one aggregates coverage reports. `-Pwebui` adds the opt-in `Mage.WebProxy` as the twelfth.
 
 | Module | Contents |
 |---|---|
@@ -17,7 +17,7 @@ The Maven reactor builds twelve modules: nine ship runtime code, two hold tests 
 | `Mage.Server.Console` | Headless console tools, including `BotGameRunner` used by the automated game scripts. |
 | `Mage.Server.Plugins` | One module per player type, game type, deck type, and tournament type. The LLM player is `Mage.Player.LLM`. |
 | `Mage.Client` | The Swing desktop client, its `release/` tree, sample decks, sounds, and backgrounds. |
-| `Mage.WebProxy` | The Jetty WebSocket proxy plus the React frontend sources it serves. |
+| `Mage.WebProxy` | The Jetty WebSocket proxy plus the React frontend sources it serves. Opt-in module: build with `-Pwebui`. |
 | `Mage.Plugins` | Plugin host module with a sample counter plugin. |
 | `Mage.Tests` | JUnit suites and deck fixtures, including the LLM test base classes. |
 | `Mage.Verify` | Card-data verification suite. |
@@ -57,7 +57,8 @@ Every module writes to its own `target/` directory. The files that matter after 
 | `Mage.Server.Console/target/mage-server-console-<version>.jar` | Headless runner used by `run-bot-game.sh`. |
 | `Mage.WebProxy/target/mage-web-proxy-<version>.jar` | Thin proxy jar; its dependencies sit in `Mage.WebProxy/target/lib/`. |
 | `Mage.WebProxy/web/frontend/index.html` and `assets/` | React build output. Generated, never edited by hand. |
-| `Mage.Client/release/lib/`, `Mage.Server/release/lib/`, `Mage.Server/release/plugins/` | Populated by `deploy-release.sh`; not tracked by git. |
+| `Mage.Server/release/lib/`, `Mage.Server/release/plugins/` | Populated by `deploy-release.sh`; not tracked by git. |
+| `Mage.Client/release/lib/` | Not tracked by git and not populated by any script in this tree; use the `Mage.Client/target/mage-client.zip` archive, or populate the directory yourself. |
 
 The version in every artifact name comes from `<mage-version>` in the root `pom.xml`.
 
@@ -94,7 +95,7 @@ The database files under `db/` are ignored by git. Deleting them is safe: the se
 
 ## Deployed tree
 
-After `deploy-release.sh` the two release trees are the only ones the launchers read:
+The release layout the launchers expect (server tree from `deploy-release.sh`; client tree from `mage-client.zip`):
 
 ```text
 Mage.Server/release/
@@ -103,7 +104,7 @@ Mage.Server/release/
 │   ├── log4j.properties    server logging configuration
 │   └── security.policy
 ├── lib/                    engine, sets, common, server, and plugin jars
-├── plugins/                LLM player plugin and web proxy jar
+├── plugins/                LLM player plugin (plus legacy web proxy jar only with XMAGE_WEBUI=1)
 ├── server.msg.txt          message of the day
 └── startServer.sh          upstream launcher, not used by scripts/
 

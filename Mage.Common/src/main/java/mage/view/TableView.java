@@ -9,6 +9,7 @@ import mage.game.Seat;
 import mage.game.Table;
 import mage.game.draft.Draft;
 import mage.game.draft.DraftOptions;
+import mage.game.match.Match;
 import mage.game.match.MatchOptions;
 import mage.game.match.MatchPlayer;
 import mage.game.mulligan.MulliganType;
@@ -48,6 +49,15 @@ public class TableView implements Serializable {
     private final boolean rated;
     private final boolean passworded;
     private final boolean spectatorsAllowed;
+    // TV metadata: identity of the current match/game and the actual game start
+    // (createTime is table creation time while waiting and match start once running)
+    private UUID matchId;
+    private UUID currentGameId;
+    private Long gameStartTime;
+    private Integer matchTimeLimitSeconds;
+    // Additive: the event's stable id, so a client can resolve a lobby
+    // tournament row to its tournament view without a table-id guess.
+    private UUID tournamentId;
 
     public TableView(Table table) {
         this.tableId = table.getId();
@@ -67,6 +77,7 @@ public class TableView implements Serializable {
             }
         }
         this.isTournament = table.isTournament();
+        this.tournamentId = table.isTournament() ? table.getTournament().getId() : null;
         for (Seat seat : table.getSeats()) {
             seats.add(new SeatView(seat));
         }
@@ -78,9 +89,18 @@ public class TableView implements Serializable {
             } else {
                 tableStateText = table.getState().toString();
             }
-            for (Game game : table.getMatch().getGames()) {
+            Match match = table.getMatch();
+            for (Game game : match.getGames()) {
                 games.add(game.getId());
             }
+            this.matchId = match.getId();
+            for (Game game : match.getGames()) {
+                if (game.getStartTime() != null && !game.hasEnded()) {
+                    this.currentGameId = game.getId();
+                    this.gameStartTime = game.getStartTime().getTime();
+                }
+            }
+            this.matchTimeLimitSeconds = match.getOptions().getMatchTimeLimit().getPrioritySecs();
             StringBuilder sb = new StringBuilder();
             StringBuilder sbScore = new StringBuilder();
             for (MatchPlayer matchPlayer : table.getMatch().getPlayers()) {
@@ -132,6 +152,10 @@ public class TableView implements Serializable {
             this.spectatorsAllowed = table.getMatch().getOptions().isSpectatorsAllowed();
         } else {
             // TOURNAMENT
+            this.matchId = null;
+            this.currentGameId = null;
+            this.gameStartTime = null;
+            this.matchTimeLimitSeconds = table.getTournament().getOptions().getMatchOptions().getMatchTimeLimit().getPrioritySecs();
             if (table.getTournament().getOptions().getNumberRounds() > 0) {
                 this.gameType = this.gameType + ' ' + table.getTournament().getOptions().getNumberRounds() + " Rounds";
             } else if (table.getTournament().getOptions().getMatchOptions().isSingleGameTourney()) {
@@ -338,5 +362,21 @@ public class TableView implements Serializable {
 
     public boolean isPassworded() {
         return passworded;
+    }
+
+    public UUID getMatchId() {
+        return matchId;
+    }
+
+    public UUID getCurrentGameId() {
+        return currentGameId;
+    }
+
+    public Long getGameStartTime() {
+        return gameStartTime;
+    }
+
+    public Integer getMatchTimeLimitSeconds() {
+        return matchTimeLimitSeconds;
     }
 }

@@ -47,6 +47,7 @@ import java.util.UUID;
  * @author LevelX2
  */
 public class OfferingAbility extends StaticAbility implements AlternateManaPaymentAbility {
+    private static final long serialVersionUID = -1496579128956514151L; // save-compat pin: 1.4.63V1 corpus
 
     private final FilterControlledPermanent filter;
 
@@ -84,7 +85,7 @@ public class OfferingAbility extends StaticAbility implements AlternateManaPayme
     }
 
     @Override
-    public void addSpecialAction(Ability source, Game game, ManaCost unpaid) {
+    public void addSpecialAction(Ability source, Game game) {
         // No special Action
     }
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Backup XMage source tree (excluding images, builds, and logs)
-# Usage: ./backup.sh [output_dir]  (default: ~/Downloads)
+# Usage: ./backup.sh [output_dir]  (default: $HOME/Documents/Backups/Xmage)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

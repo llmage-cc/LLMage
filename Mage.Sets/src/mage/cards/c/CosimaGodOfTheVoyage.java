@@ -19,6 +19,7 @@ import mage.game.Game;
 import mage.game.events.GameEvent;
 import mage.game.permanent.Permanent;
 import mage.players.Player;
+import mage.util.CardUtil;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -29,6 +30,7 @@ import java.util.stream.Collectors;
  * @author TheElk801
  */
 public final class CosimaGodOfTheVoyage extends ModalDoubleFacedCard {
+    private static final long serialVersionUID = 8154610184351646491L; // save-compat pin: 1.4.63V1 corpus
 
     private static final FilterPermanent filter = new FilterControlledPermanent(SubType.VEHICLE, "a Vehicle you control");
 
@@ -231,7 +233,7 @@ class CosimaGodOfTheVoyageReturnEffect extends OneShotEffect {
 
         // draw and boost
         player.drawCards(newCount, source, game);
-        Permanent permanent = game.getPermanent(card.getId());
+        Permanent permanent = CardUtil.getPermanentFromCardPutToBattlefield(card, game);
         if (permanent != null) {
             permanent.addCounters(CounterType.P1P1.createInstance(newCount), player.getId(), source, game);
         }

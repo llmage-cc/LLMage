@@ -26,8 +26,8 @@ what the fork adds. Fork-specific material is marked with a callout:
 
 | Addition | Where it lives | What it gives you |
 |---|---|---|
-| LLM player plugin | `Mage.Server.Plugins/Mage.Player.LLM` | A player type, `Computer - LLM`, that sends every game decision to an OpenAI-compatible endpoint |
-| Web proxy and browser client | `Mage.WebProxy` | A Jetty 12 WebSocket proxy plus a React client, so a browser can play without the desktop client |
+| LLM player plugin | `Mage.Server.Plugins/Mage.Player.LLM` | A player type, `Computer - LLM`, that sends non-trivial game decisions to an OpenAI-compatible endpoint |
+| Web proxy and browser client | `Mage.WebProxy` | A Jetty 12 WebSocket proxy plus a React client, so a browser can play without the desktop client (legacy web UI; opt-in build with `-Pwebui`) |
 | Core patches | `Mage`, `Mage.Common`, `Mage.Client`, `Mage.Server` | The player-type constant, per-seat configuration transport, the personality registry, the game-log collector, and the streaming poller |
 
 ### The LLM player plugin
@@ -52,9 +52,11 @@ clients every 500 ms while a model is thinking.
 
 ## What an LLM opponent does
 
-An LLM seat is not a heuristic bot with a language model bolted on. Every card-level decision a
-human player would make is put to the model, with the full board state, the legal options, and the
-conversation so far. Low-level mechanics such as mana payment stay in engine code. The engine keeps
+An LLM seat is not a heuristic bot with a language model bolted on. Non-trivial card-level decisions
+are put to the model, with the full board state, the legal options, and the conversation so far.
+No-choice priority windows pass deterministically, and a window whose only real action is one land
+play uses a deterministic land-play fast path; rejection by the engine falls back to the model path.
+Low-level mechanics such as mana payment stay in engine code. The engine keeps
 a conversation per seat rather than asking isolated questions, so the model can carry a plan from
 turn to turn.
 
@@ -83,8 +85,8 @@ play.
 | Sideboard | Cards in and out between games of a match |
 
 The model chooses from a numbered list; a rejected choice is explained to it and it tries again.
-If the endpoint fails repeatedly, the game stops with an error naming the provider instead of
-quietly falling back to heuristic play.
+An exhausted provider failure at ordinary priority logs an explicit pass; callbacks without a legal
+pass use an explicit forfeit. Neither path quietly falls back to heuristic play.
 
 ## Two clients, one server
 

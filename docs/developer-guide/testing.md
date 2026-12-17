@@ -24,7 +24,7 @@ Build and install the modules first. A test run that compiles against stale inst
 
 ```bash
 export MAVEN_OPTS=-Xmx9g
-mvn clean install -DskipTests
+mvn clean install -DskipTests -Pllmage
 ```
 
 For a single module with its dependencies installed first:
@@ -66,7 +66,7 @@ Useful switches:
 
 ## The LLM suite
 
-`Mage.Tests/src/test/java/org/mage/test/LLM` contains 62 test classes and roughly 330 test methods. They fall into these groups:
+`Mage.Tests/src/test/java/org/mage/test/LLM` contains 119 test classes and 542 `@Test` annotations. They fall into these groups:
 
 | Group | Examples | What is verified |
 |---|---|---|
@@ -74,11 +74,11 @@ Useful switches:
 | Prompt construction | `LLMCardTextOnceTest`, `LLMCanonicalModeNumberingTest`, `LLMLabelHygieneTest` | Headers, numbering, card-text deduplication, labels |
 | Configuration | `LLMApplyOverridesTest`, `LLMSeatConfigCreationTest`, `LLMConfigContextWindowTest` | Per-seat values override server defaults correctly |
 | Thinking and retries | `LLMThinkingDialectTest`, `LLMEffortLadderTest`, `LLMNoThinkingFinalAttemptBodyTest` | The request body changes per attempt as designed |
-| Failure handling | `LLMTerminalFailureEndgameTest`, `LLMSideboardTerminalFailureTest`, `LLMPriorityRetryExhaustedFallbackTest` | A dead provider ends the game cleanly instead of hanging |
+| Failure handling | `LLMTerminalFailureEndgameTest`, `LLMSideboardTerminalFailureTest`, `LLMPriorityRetryExhaustedFallbackTest` | Callback-specific pass or forfeit behavior prevents hangs without inventing an action |
 | Replay and serialization | `LLMApiKeySerializationTest`, `LLMBetweenGamesReplayDataTest` | Keys are not persisted; replay data is scoped per game |
 | Concurrency | `LLMGameLogConcurrencyTest`, `LLMPostGameSurvivesConcurrentLogTest` | Log appends and post-game writes do not race |
 
-About twenty classes extend `CardTestPlayerBaseLLM`. Player A is the LLM seat, Player B is a scripted opponent. The fixture uses a dummy deck, disables deck assessment, and forces mulligan to keep so injected test cards are not discarded. Tests that need a specific model answer inject a scripted `LLMClient` subclass through `TestLLMPlayer.injectTestClient`; they do not contact a provider.
+55 classes extend `CardTestPlayerBaseLLM`. Player A is the LLM seat, Player B is a scripted opponent. The fixture uses a dummy deck, disables deck assessment, and forces mulligan to keep so injected test cards are not discarded. Tests that need a specific model answer inject a scripted `LLMClient` subclass through `TestLLMPlayer.injectTestClient`; they do not contact a provider.
 
 `LLMBasicTest` is the live integration test. It runs only when `-Dxmage.llm.endpoint` and `-Dxmage.llm.model` are set, or when a local Ollama answers at `localhost:11434`; otherwise it is skipped. Use a local model for this test. A real cloud key passed as a `-D` flag is visible in the process argument list.
 
@@ -95,8 +95,10 @@ The suite proves that decision plumbing, request shape, retry behavior, and fail
 
 ## Proxy unit tests
 
+`Mage.WebProxy` is opt-in and not in the default reactor, so add `-Pwebui`:
+
 ```bash
-mvn test -pl Mage.WebProxy
+mvn -Pwebui test -pl Mage.WebProxy
 ```
 
 The module has 41 test classes covering:
@@ -134,6 +136,15 @@ mvn -pl Mage.Verify test -Dtest=VerifyCardDataTest \
   -Dxmage.tests.verifyCheckSetCodes="MSH;MSC"
 ```
 
+The MTGJSON-backed checks read a pinned local dataset when `-Dxmage.mtgjson.dir=<dir>` is set: `MtgJsonService.openDataset` opens `AllPrintings.json.zip` and `AtomicCards.json.zip` from that directory only, never downloads or refreshes, and fails hard when the directory or a file is missing or unreadable. `Mage.Verify/mtgjson-pin.txt` records each file's SHA-256, but the service verifies no checksum, so the pin is a manual provenance record. There is no Maven workflow for this audit in the tree; it is a local invocation:
+
+```bash
+mvn -pl Mage.Verify test -Dtest='MtgJsonServicePinnedDir*' \
+  -Dxmage.mtgjson.dir=<staging-dir>
+```
+
+To refresh the dataset deliberately, run `scripts/refresh-mtgjson-pin.sh`. It downloads the current MTGJSON v5 files, prints the new pin lines and the staging steps, and changes nothing itself. Stage the same bytes for the audit host and verify them with `sha256sum` against the pin before committing it; never hand-edit the pin hashes.
+
 The suite checks card metadata, rules text, set and rarity registration, and other data invariants. Run it after adding or editing cards. It does not test gameplay; pair it with a rules test in `Mage.Tests`.
 
 ## Serialization and replay gates
@@ -145,7 +156,7 @@ mvn -pl Mage,Mage.Common,Mage.Server -am install -DskipTests
 make check-serial-uid
 ```
 
-`check-serial-uid` runs two checks. `check-serial-uid-drift.sh` inventories every serializable class in the save-surface modules and verifies that each has an explicit pin or an allow-list entry; with `--changed <base>` it also verifies that changed classes keep their pin. `check-save-uid-manifest.sh` compares the whole save surface against a persisted class-to-UID manifest and fails on a changed UID, a missing class, a new class, or a stale row.
+`check-serial-uid` runs two checks. `check-serial-uid-drift.sh` inventories every serializable class in the save-surface modules and verifies that each has an explicit pin or an allow-list entry; `--changed [BASE]` is accepted for compatibility but `BASE` is ignored, because phase 2 delegates to `check-save-uid-manifest.sh`, which checks every save-surface class against the persisted manifest (a strict superset of the changed-vs-base check). `check-save-uid-manifest.sh` fails on a changed UID, a missing class, a new class, or a stale row.
 
 The manifest gate has a self-test that perturbs an in-scope class and confirms the gate fails:
 
@@ -153,7 +164,7 @@ The manifest gate has a self-test that perturbs an in-scope class and confirms t
 make check-serial-uid-selftest XMAGE_GAME_FIXTURES=<path-to-saves>
 ```
 
-The repository ships no `.game` fixtures, so the self-test stops unless `XMAGE_GAME_FIXTURES` points at a directory of saves. The operational check is:
+The repository tracks one `.game` fixture, `scripts/fixtures/replay-pregame.game`, used by the cross-game replay harness; it is not a self-test corpus, so the self-test stops unless `XMAGE_GAME_FIXTURES` points at a directory of saves. The operational check is:
 
 ```bash
 bash scripts/check-save-uid-manifest.sh --affected-saves <path-to-saves>

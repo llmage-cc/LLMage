@@ -47,6 +47,7 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 public interface Game extends MageItem, Serializable, Copyable<Game> {
+    public static final long serialVersionUID = -6976516357318283116L; // save-compat pin: 1.4.63V1 corpus
 
     /**
      * Return global game index (used for better logs and history)
@@ -191,11 +192,11 @@ public interface Game extends MageItem, Serializable, Copyable<Game> {
     /**
      * Returns opponents list in range for the given playerId. Use it to interate by starting turn order.
      * <p>
-     * Warning, it will return leaved players until end of turn. For dialogs and one shot effects use excludeLeavedPlayers
+     * Leaved players are excluded. For stats about players actions (e.g. watchers for this turn) and opponent's turn
+     * checks use excludeLeavedPlayers = false
      */
-    // TODO: check usage of getOpponents in cards and replace with correct call of excludeLeavedPlayers, see #13289
     default Set<UUID> getOpponents(UUID playerId) {
-        return getOpponents(playerId, false);
+        return getOpponents(playerId, true);
     }
 
     /**
@@ -452,6 +453,18 @@ public interface Game extends MageItem, Serializable, Copyable<Game> {
      * Critical error: a game can't continue, so end it with a technical winner and without game mechanics
      */
     void endWithTechnicalWinner(String reason);
+
+    /**
+     * Critical error: a game can't continue, so end it with a technical winner
+     * and without game mechanics, leaving one seat out of the winner choice.
+     *
+     * @param disconnectedPlayerId the seat that lost its connection, or null
+     *                             when the error names no seat. That seat never
+     *                             wins such a game (settled contract): the
+     *                             remaining seats are ranked by life, then
+     *                             priority time left, then random.
+     */
+    void endWithTechnicalWinner(String reason, UUID disconnectedPlayerId);
 
     void cleanUp();
 
